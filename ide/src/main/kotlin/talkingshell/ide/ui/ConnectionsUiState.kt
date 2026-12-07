@@ -45,6 +45,12 @@ internal object ConnectionsUiState {
         repository.remove(connection)
     }
 
+    /** 连接时补录的密码：落凭据库，之后同一连接不再询问。 */
+    fun savePassword(connection: Connection, password: String) {
+        ensureLoaded()
+        (repository as? PersistentConnectionRepository)?.savePassword(connection, password)
+    }
+
     /** RUN 时按名称或 `user@host:port` 反查连接；找不到返回 null。 */
     fun findByTarget(target: String): Connection? {
         val key = target.trim()

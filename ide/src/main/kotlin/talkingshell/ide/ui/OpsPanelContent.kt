@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,8 @@ import java.time.format.DateTimeFormatter
 private val REFRESH_OPTIONS = listOf(1_000L to "1s", 5_000L to "5s", 10_000L to "10s", 0L to "PAUSE")
 private const val DEFAULT_INTERVAL_MS = 5_000L
 private const val HISTORY_SIZE = 40
+/** 标签页切走后，空闲超过这个时长就释放 SSH 会话，避免占用服务端资源。 */
+private const val IDLE_TIMEOUT_MS = 5 * 60 * 1_000L
 
 private val SAMPLED_FORMAT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
@@ -64,10 +67,13 @@ internal fun OpsPanelContent(
     connection: Connection?,
     savedPassword: String,
     passwordProvider: () -> String?,
+    visible: State<Boolean>,
 ) {
     val style = terminalStyle()
+    val isVisible by visible
     var snapshot by remember { mutableStateOf<SystemSnapshot?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var releasedByIdle by remember(connection?.id) { mutableStateOf(false) }
     var sampling by remember { mutableStateOf(false) }
     var intervalMs by remember { mutableStateOf(DEFAULT_INTERVAL_MS) }
     var credential by remember(connection?.id) { mutableStateOf(savedPassword) }
@@ -110,6 +116,7 @@ internal fun OpsPanelContent(
                 onSuccess = { sample ->
                     snapshot = sample
                     errorText = null
+                    releasedByIdle = false
                     loadHistory.add(sample.load.one)
                     if (loadHistory.size > HISTORY_SIZE) loadHistory.removeAt(0)
                 },
@@ -128,12 +135,30 @@ internal fun OpsPanelContent(
         }
     }
 
-    LaunchedEffect(connection?.endpoint, intervalMs) {
-        if (connection == null) return@LaunchedEffect
+    LaunchedEffect(connection?.endpoint, intervalMs, isVisible) {
+        // 标签页切走时停止轮询；5 分钟后由下面的 effect 释放会话
+        if (connection == null || !isVisible) return@LaunchedEffect
         while (true) {
             sampleOnce()
             if (intervalMs <= 0L) break
             delay(intervalMs)
+        }
+    }
+
+    LaunchedEffect(connection?.id, isVisible) {
+        if (connection == null) return@LaunchedEffect
+        if (isVisible) {
+            releasedByIdle = false
+            return@LaunchedEffect
+        }
+        delay(IDLE_TIMEOUT_MS)
+        val active = source ?: return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            runCatching { active.close() }
+        }
+        if (source === active) {
+            source = null
+            releasedByIdle = true
         }
     }
 
@@ -151,7 +176,13 @@ internal fun OpsPanelContent(
             onRefresh = { scope.launch { sampleOnce() } }
         )
 
-        StatusLine(snapshot = snapshot, errorText = errorText, sampling = sampling, style = style)
+        StatusLine(
+            snapshot = snapshot,
+            errorText = errorText,
+            releasedByIdle = releasedByIdle,
+            sampling = sampling,
+            style = style,
+        )
 
         TerminalRule(style)
 
@@ -221,10 +252,12 @@ private fun Header(
 private fun StatusLine(
     snapshot: SystemSnapshot?,
     errorText: String?,
+    releasedByIdle: Boolean,
     sampling: Boolean,
     style: Style,
 ) {
     val text = when {
+        releasedByIdle -> "source: ssh · idle session released · 切回后自动重连"
         errorText != null -> "! $errorText"
         snapshot != null -> buildString {
             append("source: ssh · sampled ")
@@ -239,7 +272,11 @@ private fun StatusLine(
         text,
         fontSize = 10.sp,
         fontFamily = FontFamily.Monospace,
-        color = if (errorText != null) style.danger else style.muted
+        color = when {
+            errorText != null -> style.danger
+            releasedByIdle -> style.accent
+            else -> style.muted
+        }
     )
 }
 

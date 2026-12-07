@@ -6,8 +6,8 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.JBUI
-import talkingshell.core.model.Connection
 import talkingshell.ide.ssh.SshShellSession
+import talkingshell.ide.ui.ConnectionsUiState
 import talkingshell.ide.ui.PasswordPromptDialog
 import talkingshell.ide.ui.Style
 import talkingshell.ide.ui.currentStyle
@@ -53,25 +53,24 @@ internal class TerminalViewPanel(
     fun focusComponent(): JComponent? = widget
 
     fun dispose() {
-        widget?.let { JediTermBridge.dispose(it) }
+        // 先停 SSH 会话：销毁 PTY 会让 JediTerm 读线程的阻塞 read() 拿到 EOF 退出，
+        // 之后再 dispose 组件，避免组件等待一个还卡在 read() 上的线程。
         session?.close()
+        widget?.let { JediTermBridge.dispose(it) }
         widget = null
         session = null
         runCatching { Disposer.dispose(terminalParent) }
     }
 
     private fun startSession() {
-        val password = resolvePassword() ?: run {
-            showMessage("! 需要密码才能建立连接")
-            return
-        }
+        val password = resolvePassword()
 
         ApplicationManager.getApplication().executeOnPooledThread {
-            // 连接要等网络，正好借这段时间把终端组件的类先加载好，避免 EDT 上首次创建时卡一下
+            // 进程启动期间顺便把终端组件的类先加载好，避免 EDT 上首次创建时卡一下
             JediTermBridge.preload()
 
             val connected = runCatching {
-                SshShellSession(file.connection, file.name, password).also { it.connect() }
+                SshShellSession(file.connection, file.name, file.connection.password).also { it.connect() }
             }
 
             ApplicationManager.getApplication().invokeLater {
@@ -79,7 +78,7 @@ internal class TerminalViewPanel(
                     onSuccess = { shell ->
                         session = shell
                         attachTerminal(shell)
-                        setStatus("connected · ${file.connection.endpoint}")
+                        setStatus("ssh started · ${file.connection.endpoint}")
                     },
                     onFailure = { error ->
                         LOG.info("TalkingShell: ssh shell connect failed", error)
@@ -110,13 +109,16 @@ internal class TerminalViewPanel(
         created.requestFocusInWindow()
     }
 
-    private fun resolvePassword(): String? {
-        TerminalPasswordCache.get(file.connection)?.let { return it }
-
+    /**
+     * 取连接密码：连接里已保存（凭据库）就直接用；否则弹一次窗，输入后落凭据库，
+     * 下次不再问。取消则留空，交给 ssh 自己在 PTY 里问（兼容公钥/keychain 免密）。
+     */
+    private fun resolvePassword(): String {
+        if (file.connection.password.isNotBlank()) return file.connection.password
         val dialog = PasswordPromptDialog(project, file.connection)
-        if (!dialog.showAndGet()) return null
-        val entered = dialog.password().takeIf { it.isNotBlank() } ?: return null
-        TerminalPasswordCache.put(file.connection, entered)
+        if (!dialog.showAndGet()) return ""
+        val entered = dialog.password().takeIf { it.isNotBlank() } ?: return ""
+        ConnectionsUiState.savePassword(file.connection, entered)
         return entered
     }
 
@@ -221,25 +223,5 @@ internal class TerminalViewPanel(
 
     private companion object {
         val LOG = Logger.getInstance(TerminalViewPanel::class.java)
-    }
-}
-
-/**
- * 本次 IDE 会话内的密码缓存。
- *
- * 连接对象里已经带了凭据库读出的密码时不会走到这里；只有弹窗输入的密码存进内存，
- * 同一连接再次打开标签页时不必重复输入。只活在内存里，IDE 退出即失效。
- */
-internal object TerminalPasswordCache {
-
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-    fun get(connection: Connection): String? {
-        if (connection.password.isNotBlank()) return connection.password
-        return cache[connection.id]
-    }
-
-    fun put(connection: Connection, password: String) {
-        cache[connection.id] = password
     }
 }

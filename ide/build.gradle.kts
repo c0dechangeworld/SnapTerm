@@ -15,8 +15,7 @@ dependencies {
     // 领域层不依赖平台，ide 单向依赖 core
     implementation(project(":core"))
 
-    // 终端输出：mwiede/jsch（exec 通道的 stdout 直接是 InputStream，最可靠）
-    implementation("com.github.mwiede:jsch:0.2.20")
+    // 交互式 SSH 终端用 pty4j 启动系统 ssh；pty4j 由 IDE 核心 util.jar 提供，无需额外依赖
 
     // 运维面板的会话复用仍在用 MINA（SshSession/SshClientFactory），两个库暂时并存
     implementation("org.apache.sshd:sshd-core:2.13.2") {

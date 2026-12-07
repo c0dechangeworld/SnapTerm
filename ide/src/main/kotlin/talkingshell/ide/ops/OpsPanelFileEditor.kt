@@ -10,6 +10,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.awt.ComposePanel
 import org.jetbrains.jewel.bridge.JewelToolWindowComposePanel
 import org.jetbrains.jewel.foundation.ExperimentalJewelApi
 import talkingshell.core.model.Connection
@@ -31,12 +34,16 @@ internal class OpsPanelFileEditor(
     private val userData = UserDataHolderBase()
     private val listeners = mutableListOf<PropertyChangeListener>()
 
+    /** 标签页是否可见：不可见时暂停 SSH 轮询，避免后台空转。 */
+    private val editorVisible = mutableStateOf(true)
+
     private val panel: JComponent = JewelToolWindowComposePanel {
         val connection = virtualFile.getUserData(OPS_PANEL_CONNECTION)
         OpsPanelContent(
             connection = connection,
             savedPassword = connection?.password.orEmpty(),
-            passwordProvider = { promptPassword(connection) }
+            passwordProvider = { promptPassword(connection) },
+            visible = editorVisible
         )
     }
 
@@ -77,8 +84,35 @@ internal class OpsPanelFileEditor(
 
     override fun <T> putUserData(key: Key<T>, value: T?) = userData.putUserData(key, value)
 
+    override fun selectNotify() {
+        editorVisible.value = true
+    }
+
+    override fun deselectNotify() {
+        editorVisible.value = false
+    }
+
+    /**
+     * 标签页被关闭时释放资源。
+     *
+     * Jewel 返回的是包装过的 JPanel，真正的 [ComposePanel] 在里面，
+     * 必须显式 dispose，否则整个 composition（包括 SSH 轮询协程）会一直活着。
+     */
     override fun dispose() {
+        editorVisible.value = false
         listeners.clear()
+        disposeComposePanel(panel)
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun disposeComposePanel(component: JComponent) {
+        if (component is ComposePanel) {
+            runCatching { component.dispose() }
+            return
+        }
+        component.components.forEach { child ->
+            if (child is JComponent) disposeComposePanel(child)
+        }
     }
 }
 

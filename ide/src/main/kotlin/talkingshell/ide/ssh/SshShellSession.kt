@@ -1,20 +1,27 @@
 package talkingshell.ide.ssh
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
-import com.jcraft.jsch.ChannelShell
-import com.jcraft.jsch.Session
+import com.pty4j.PtyProcess
+import com.pty4j.PtyProcessBuilder
+import com.pty4j.WinSize
 import talkingshell.core.model.Connection
 import java.io.BufferedInputStream
+import java.io.File
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 一路交互式 SSH shell 会话（PTY 模式）。
+ * 一路交互式 SSH shell 会话。
  *
- * 连接来自 [SshSessionPool]：同一主机只握手一次，多个标签页共享同一条 SSH 连接。
- * 键盘输入不直接在调用线程（EDT）里写 JSch 流，而是进队列由专用写线程发送，
- * 这样网络抖动时不会把编辑器卡住。
+ * 不再用 JSch 自己实现 SSH 协议，而是用 pty4j 给系统 `ssh` 进程开一个 PTY，
+ * 把它的输入输出直接接到 JediTerm。这样交互行为和你平时在终端里敲 ssh 完全一致：
+ * 读写走的是同一套经过高度优化的原生实现，而不是 Java 侧的协议栈。
+ *
+ * 认证也交给系统 ssh：配好公钥/keychain 就是免密；纯密码时若连接里保存了密码，
+ * 检测到 ssh 的 password 提示就自动写进 PTY，不必每次手输；没保存则留在终端里输入。
  */
 internal class SshShellSession(
     private val connection: Connection,
@@ -24,34 +31,37 @@ internal class SshShellSession(
 
     private val log = Logger.getInstance(SshShellSession::class.java)
 
-    private var channel: ChannelShell? = null
+    private var process: PtyProcess? = null
     private var reader: InputStreamReader? = null
-    private var lastColumns = 0
-    private var lastRows = 0
+    private var lastColumns = DEFAULT_COLUMNS
+    private var lastRows = DEFAULT_ROWS
 
-    /** 队列里带进入时刻，用于区分“发送慢”还是“网络慢”。 */
-    private val writeQueue = LinkedBlockingQueue<Pair<ByteArray, Long>>()
+    /** 键盘输入先入队，专用线程写本地 PTY，避免 EDT 被任何阻塞卡住。 */
+    private val writeQueue = LinkedBlockingQueue<ByteArray>()
 
-    @Volatile
-    private var closed = false
+    private val closed = AtomicBoolean(false)
 
     /** 最近一次按键的时刻（纳秒），用于统计“按键 → 首个回显”的往返。 */
     @Volatile
     private var keySentAt = 0L
 
+    /** 自动应答状态：只在认证阶段盯 password 提示，且最多填两次，避免密码错误时无限重试。 */
+    private val promptBuffer = StringBuilder()
+    @Volatile
+    private var authDeadline = 0L
+    private var passwordAttempts = 0
+
+    /** 自动填密码后要显示在终端里的一行说明，避免从密码提示直接跳到登录横幅太突兀。 */
+    private var pendingNotice: String? = null
+
     private val writer = Thread {
         try {
             while (!Thread.currentThread().isInterrupted) {
-                val (data, enqueuedAt) = writeQueue.take()
-                val stream = channel?.outputStream ?: continue
+                val data = writeQueue.take()
+                val stream = process?.outputStream ?: continue
                 runCatching {
                     stream.write(data)
                     stream.flush()
-                    // 入队到真正写完的耗时；远小于 echo latency 说明慢在网络，反之说明写阻塞
-                    val sendMs = (System.nanoTime() - enqueuedAt) / 1_000_000
-                    if (sendMs >= 20) {
-                        log.info("TalkingShell: send latency ${sendMs}ms")
-                    }
                 }
             }
         } catch (_: InterruptedException) {
@@ -64,42 +74,64 @@ internal class SshShellSession(
 
     fun connect() {
         val startedAt = System.currentTimeMillis()
-        var attempts = 0
 
-        while (true) {
-            val session: Session = SshSessionPool.acquire(connection, password)
-            try {
-                val newChannel = session.openChannel("shell") as ChannelShell
-                newChannel.setPtyType("xterm-256color")
-                lastColumns = DEFAULT_COLUMNS
-                lastRows = DEFAULT_ROWS
-                newChannel.setPtySize(DEFAULT_COLUMNS, DEFAULT_ROWS, DEFAULT_COLUMNS * CELL_W, DEFAULT_ROWS * CELL_H)
+        val command = buildCommand()
+        val env = HashMap(System.getenv()).apply { put("TERM", "xterm-256color") }
 
-                // JSch 官方顺序：先拿流，再 connect；外层加缓冲，减少底层读取次数
-                val input = BufferedInputStream(newChannel.inputStream, 64 * 1024)
-                reader = InputStreamReader(input, StandardCharsets.UTF_8)
-                newChannel.connect(TIMEOUT_MS)
-                channel = newChannel
+        val started = PtyProcessBuilder(command)
+            .setEnvironment(env)
+            .setInitialColumns(DEFAULT_COLUMNS)
+            .setInitialRows(DEFAULT_ROWS)
+            .setRedirectErrorStream(true)
+            .start()
 
-                log.info("TalkingShell: shell ready in ${System.currentTimeMillis() - startedAt}ms, $name")
-                return
-            } catch (ex: Exception) {
-                SshSessionPool.release(connection)
-                if (++attempts >= 2) throw ex
-                log.info("TalkingShell: shell open failed, retrying once, $name", ex)
-            }
+        process = started
+        reader = InputStreamReader(
+            BufferedInputStream(started.inputStream, 64 * 1024),
+            StandardCharsets.UTF_8,
+        )
+        if (password.isNotBlank()) {
+            authDeadline = System.currentTimeMillis() + AUTH_WINDOW_MS
         }
+
+        log.info("TalkingShell: ssh pty ready in ${System.currentTimeMillis() - startedAt}ms, $name")
     }
+
+    private fun buildCommand(): Array<String> {
+        val command = mutableListOf<String>(sshExecutable(), "-tt")
+        if (connection.port != DEFAULT_PORT) {
+            command += listOf("-p", connection.port.toString())
+        }
+        // 首次连接自动接受新主机密钥；行为与之前的 JSch StrictHostKeyChecking=no 一致
+        command += listOf("-o", "StrictHostKeyChecking=accept-new")
+
+        val user = connection.user.ifBlank { null }
+        command += if (user == null) connection.host else "$user@${connection.host}"
+        return command.toTypedArray()
+    }
+
+    private fun sshExecutable(): String =
+        listOf("/usr/bin/ssh", "/bin/ssh").firstOrNull { File(it).canExecute() } ?: "ssh"
 
     /** 供 JediTerm 读取远端输出；阻塞直到有数据或 EOF。 */
     fun read(chars: CharArray, offset: Int, length: Int): Int {
+        // 自动填密码的提示优先输出，让终端里能看到“发生了什么”
+        pendingNotice?.let { notice ->
+            val count = minOf(notice.length, length)
+            notice.toCharArray().copyInto(chars, offset, 0, count)
+            pendingNotice = if (count < notice.length) notice.substring(count) else null
+            return count
+        }
+
         val read = reader?.read(chars, offset, length) ?: -1
         if (read > 0) {
+            if (authDeadline > System.currentTimeMillis()) {
+                watchPasswordPrompt(chars, offset, read)
+            }
             val sentAt = keySentAt
             if (sentAt != 0L) {
                 keySentAt = 0L
                 val latencyMs = (System.nanoTime() - sentAt) / 1_000_000
-                // 只报告能感知到的那部分，避免每次按键都刷日志
                 if (latencyMs >= 30) {
                     log.info("TalkingShell: echo latency ${latencyMs}ms")
                 }
@@ -108,62 +140,101 @@ internal class SshShellSession(
         return read
     }
 
+    /**
+     * 盯 ssh 的密码提示（`user@host's password:` / `Password for ...:` 等）。
+     * 只在认证窗口内、最多 [MAX_PASSWORD_ATTEMPTS] 次自动填入保存的密码。
+     * 密码错误时 ssh 会再提示一次，第二次仍失败就停下让用户自己处理，避免触发账号锁定。
+     */
+    private fun watchPasswordPrompt(chars: CharArray, offset: Int, read: Int) {
+        for (i in offset until offset + read) {
+            val c = chars[i]
+            if (c == '\n' || c == '\r') {
+                promptBuffer.setLength(0)
+                continue
+            }
+            if (promptBuffer.length >= 256) {
+                promptBuffer.delete(0, promptBuffer.length - 128)
+            }
+            promptBuffer.append(c)
+
+            if (passwordAttempts >= MAX_PASSWORD_ATTEMPTS) {
+                authDeadline = 0L
+                return
+            }
+            if (looksLikePasswordPrompt(promptBuffer)) {
+                promptBuffer.setLength(0)
+                passwordAttempts++
+                write(password + "\n")
+                // 自动填的不是真按键，别让它污染 echo latency 统计
+                keySentAt = 0L
+                // 终端里的密码提示本身不换行，前面加个回车另起一行再显示说明
+                pendingNotice = "\r\n\u001B[38;5;244m  // 已自动填充密码\u001B[0m\r\n"
+                log.info("TalkingShell: auto-filled ssh password, $name")
+            }
+        }
+    }
+
+    private fun looksLikePasswordPrompt(buffer: CharSequence): Boolean {
+        val text = buffer.toString()
+        return text.contains("password:", ignoreCase = true) ||
+            text.contains("password for", ignoreCase = true) ||
+            text.contains("口令:", ignoreCase = true)
+    }
+
     fun write(text: String) {
         write(text.toByteArray(StandardCharsets.UTF_8))
     }
 
     /** 只入队，不阻塞调用方（通常是 EDT）。 */
     fun write(bytes: ByteArray) {
-        if (closed || channel == null) return
-        // 记录按键时刻，用来量“按键 → 首个回显”的往返耗时
+        if (closed.get() || process == null) return
         if (bytes.any { it == 0x0d.toByte() || it in 0x20..0x7e }) {
             keySentAt = System.nanoTime()
         }
-        writeQueue.offer(bytes to System.nanoTime())
+        writeQueue.offer(bytes)
     }
 
     fun resize(columns: Int, rows: Int) {
-        // 布局抖动时 JediTerm 会反复回调；尺寸没变就不发窗口变更包，省一次 SSH 往返
+        // 布局抖动时 JediTerm 会反复回调；尺寸没变就不发窗口变更，省一次往返
         if (columns == lastColumns && rows == lastRows) return
         lastColumns = columns
         lastRows = rows
-        runCatching {
-            channel?.setPtySize(columns, rows, columns * CELL_W, rows * CELL_H)
-        }
+        runCatching { process?.setWinSize(WinSize(columns, rows)) }
     }
 
     fun resizeFromPixels(width: Int, height: Int) {
         resize((width / CELL_W).coerceAtLeast(20), (height / CELL_H).coerceAtLeast(5))
     }
 
-    fun isConnected(): Boolean = channel?.isConnected == true
+    fun isConnected(): Boolean = process?.isAlive == true
 
-    fun waitFor(): Int {
-        val active = channel ?: return -1
-        val deadline = System.currentTimeMillis() + 5_000
-        while (!active.isClosed && System.currentTimeMillis() < deadline) {
-            Thread.sleep(50)
-        }
-        return runCatching { active.exitStatus }.getOrDefault(-1)
-    }
+    fun waitFor(): Int = runCatching { process?.waitFor() }.getOrNull() ?: -1
 
     override fun close() {
-        closed = true
+        if (!closed.compareAndSet(false, true)) return
         writeQueue.clear()
         writer.interrupt()
 
-        runCatching { reader?.close() }
-        runCatching { channel?.disconnect() }
-        reader = null
-        channel = null
+        // 先销毁进程：PTY 关闭后 JediTerm 后台读线程阻塞的 read() 才会立刻拿到 EOF 退出。
+        // 不能先 reader.close()：InputStreamReader 的 read()/close() 共用一把锁，
+        // 在 EDT 上 close 会和仍阻塞的读线程抢锁，直接把关闭标签页卡死。
+        val active = process
+        runCatching { active?.destroy() }
 
-        // 连接本身回池，留给同一主机的下一个标签页复用
-        SshSessionPool.release(connection)
-        log.info("TalkingShell: shell closed, $name")
+        // reader 是最后才关的收尾动作，放到后台线程，彻底不占 EDT。
+        val toClose = reader
+        ApplicationManager.getApplication().executeOnPooledThread {
+            runCatching { toClose?.close() }
+        }
+        reader = null
+        process = null
+        log.info("TalkingShell: ssh pty closed, $name")
     }
 
     private companion object {
-        const val TIMEOUT_MS = 12_000
+        const val AUTH_WINDOW_MS = 30_000L
+        const val MAX_PASSWORD_ATTEMPTS = 2
+        const val DEFAULT_PORT = 22
         const val DEFAULT_COLUMNS = 120
         const val DEFAULT_ROWS = 32
         const val CELL_W = 8

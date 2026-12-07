@@ -47,6 +47,15 @@ internal class PersistentConnectionRepository(
         }
     }
 
+    /** 只更新内存中连接的密码字段并落凭据库，供连接时补录密码使用。 */
+    fun savePassword(connection: Connection, password: String) {
+        val index = items.indexOfFirst { it.id == connection.id }
+        if (index < 0) return
+        items[index] = connection.copy(password = password)
+        storePassword(items[index])
+        notifyChanged()
+    }
+
     override fun addListener(listener: () -> Unit) {
         listeners += listener
     }
