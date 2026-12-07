@@ -16,6 +16,20 @@
     <depends>com.intellij.modules.platform</depends>
     <depends>org.jetbrains.plugins.terminal</depends>
 
+    <!--
+        Compose / Jewel 属于平台的独立模块（lib/modules/*.jar），
+        默认对插件不可见。这里显式声明后，PluginClassLoader 才会把这些模块加入可见范围。
+        与 build.gradle.kts 中的 intellijPlatform.composeUI() 一一对应。
+    -->
+    <dependencies>
+        <module name="intellij.platform.compose"/>
+        <module name="intellij.libraries.compose.foundation.desktop"/>
+        <module name="intellij.libraries.skiko"/>
+        <module name="intellij.platform.jewel.foundation"/>
+        <module name="intellij.platform.jewel.ui"/>
+        <module name="intellij.platform.jewel.ideLafBridge"/>
+    </dependencies>
+
     <extensions defaultExtensionNs="com.intellij">
         <!-- 通知组必须先注册，否则 NotificationGroupManager 取组时会抛异常 -->
         <notificationGroup id="SnapTerm" displayType="BALLOON"/>
