@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,14 +34,24 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.intellij.ui.JBColor
 import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.ui.component.Text
+import talkingshell.core.model.ComposePreset
 import talkingshell.core.model.Connection
+import talkingshell.core.model.ModelProfile
 import talkingshell.core.model.Skill
+import java.awt.Cursor
+import java.awt.Font
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import javax.swing.BorderFactory
+import javax.swing.JComponent
+import javax.swing.JLabel
 
 /**
  * 视觉基调：磷光终端（CRT）。
@@ -57,8 +68,6 @@ internal interface Style {
     val muted: Color
     val accent: Color
     val danger: Color
-
-    fun borderFor(online: Boolean): Color = if (online) accent.copy(alpha = 0.55f) else border
 }
 
 internal object PhosphorDark : Style {
@@ -127,20 +136,74 @@ internal fun TerminalRule(style: Style) {
 internal fun SectionLabel(text: String, style: Style) {
     Text(
         "▸ ${text.uppercase()}",
-        fontSize = 10.sp,
+        fontSize = 11.sp,
         fontFamily = FontFamily.Monospace,
         color = style.muted,
         letterSpacing = 1.5.sp
     )
 }
 
+/**
+ * 可折叠区块的标题行：`▸ TARGET  prod-web-01`，点击整行展开/收起。
+ *
+ * [summary] 是收起状态下要留在标题上的当前值（目标名、模型名等），
+ * 让折叠后仍能看出这一块现在是什么状态；[onToggle] 为 null 时只是普通标题，不可点。
+ *
+ * 标题默认占满整行；同一行还要放别的元素时，调用方用 [modifier] 传 weight 限宽。
+ */
+@Composable
+internal fun CollapsibleLabel(
+    text: String,
+    style: Style,
+    expanded: Boolean,
+    onToggle: (() -> Unit)? = null,
+    summary: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (onToggle != null) Modifier.clickable(onClick = onToggle) else Modifier)
+            .padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (onToggle != null) {
+            Text(
+                if (expanded) "▾" else "▸",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = style.muted
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text.uppercase(),
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.muted,
+            letterSpacing = 1.5.sp
+        )
+        if (!summary.isNullOrBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                summary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = style.accent.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 /** 输入框左侧的定宽字段名，保证多个输入框左对齐。 */
 @Composable
-internal fun FieldLabel(text: String, style: Style, width: Dp = 52.dp) {
+internal fun FieldLabel(text: String, style: Style, width: Dp = 56.dp) {
     Text(
         text,
         modifier = Modifier.width(width).padding(end = 6.dp, top = 2.dp),
-        fontSize = 10.sp,
+        fontSize = 11.sp,
         fontFamily = FontFamily.Monospace,
         color = style.muted,
         letterSpacing = 1.sp
@@ -159,7 +222,7 @@ internal fun ActionText(
     Text(
         "[ $label ]",
         modifier = modifier.clickable(onClick = onClick).padding(horizontal = 6.dp, vertical = 4.dp),
-        fontSize = 11.sp,
+        fontSize = 12.sp,
         fontFamily = FontFamily.Monospace,
         color = color
     )
@@ -227,29 +290,33 @@ internal fun ConnectionRow(
     onDelete: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(if (selected) style.accent.copy(alpha = 0.07f) else style.surface)
-            .border(
-                1.dp,
-                if (selected) style.accent else style.borderFor(connection.online),
-                RectangleShape
+            // 未选中一律用普通边框：在线状态由 ● ONLINE 文字表达，避免取消选中后边框仍发亮
+            .border(1.dp, if (selected) style.accent else style.border, RectangleShape)
+            .then(
+                if (onClick != null) Modifier.clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick
+                ) else Modifier
             )
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             if (selected) "»" else index.toString().padStart(2, '0'),
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             color = if (selected) style.accent else style.muted
         )
         Spacer(Modifier.width(10.dp))
         Text(
             if (connection.online) "● ONLINE " else "○ OFFLINE",
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             color = if (connection.online) style.accent else style.muted
         )
@@ -259,14 +326,14 @@ internal fun ConnectionRow(
             connection.name,
             modifier = Modifier.weight(1f),
             textAlign = TextAlign.Center,
-            fontSize = 12.sp,
+            fontSize = 13.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
             color = style.primary
         )
         Text(
             "#${connection.protocol.name}",
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             color = style.accent.copy(alpha = 0.85f)
         )
@@ -286,25 +353,26 @@ internal fun SkillRow(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(if (selected) style.accent.copy(alpha = 0.07f) else style.surface)
             .border(1.dp, if (selected) style.accent else style.border, RectangleShape)
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             if (selected) "»" else index.toString().padStart(2, '0'),
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             color = if (selected) style.accent else style.muted
         )
         Spacer(Modifier.width(10.dp))
         Text(
             skill.name,
-            fontSize = 12.sp,
+            fontSize = 13.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
             color = style.primary
@@ -312,10 +380,124 @@ internal fun SkillRow(
         Spacer(Modifier.weight(1f))
         Text(
             skill.command,
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             color = style.accent.copy(alpha = 0.85f)
         )
+    }
+}
+
+/**
+ * 模型动作行：`» work-gpt   @work-gpt   READY`，点击把 `@模型名` 填入操作输入框。
+ *
+ * [selected] 控制选中时的亮边框；[active] 只是全局默认模型标记，不参与选中态，
+ * 否则取消选中后（active 仍是该模型）行会一直亮着。
+ */
+@Composable
+internal fun ModelActionRow(
+    index: Int,
+    profile: ModelProfile,
+    style: Style,
+    selected: Boolean,
+    active: Boolean,
+    ready: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (selected) style.accent.copy(alpha = 0.07f) else style.surface)
+            .border(1.dp, if (selected) style.accent else style.border, RectangleShape)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            if (selected) "»" else index.toString().padStart(2, '0'),
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = if (selected) style.accent else style.muted
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            profile.name.ifBlank { "(unnamed)" },
+            modifier = Modifier.weight(1f),
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = style.primary
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "@${profile.name.ifBlank { "?" }}",
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.accent.copy(alpha = 0.85f)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (active) "[ ACTIVE ]" else if (ready) "READY" else "UNSET",
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            color = if (active || ready) style.accent.copy(alpha = 0.85f) else style.muted
+        )
+    }
+}
+
+/** compose 分区的一行：`01  prod-web-01  →  @work-gpt 检查磁盘  [ x ]`，点击把组合填回输入框。 */
+@Composable
+internal fun ComposePresetRow(
+    index: Int,
+    preset: ComposePreset,
+    style: Style,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(style.surface)
+            .border(1.dp, style.border, RectangleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            index.toString().padStart(2, '0'),
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.muted
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            preset.targetLabel,
+            modifier = Modifier.weight(1f),
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "→",
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.accent
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            preset.actionLabel,
+            modifier = Modifier.weight(1f),
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.accent.copy(alpha = 0.85f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.width(6.dp))
+        ActionText("x", style, onClick = onDelete, color = style.danger)
     }
 }
 
@@ -324,6 +506,11 @@ internal fun SkillRow(
  *
  * 传了 [onClick] 时整块可点（首页用它打开「新建连接」表单），
  * 悬停时边框点亮、光标变手型，暗示这块区域是入口而不是纯文本。
+ *
+ * [mainText] 是占位框的主描述，各区块自己给（links / compose 用的不是同一句）；
+ * [hint] 是次级提示，不传时按有无点击入口给默认文案。
+ *
+ * [height] 是最小高度：内容（两行文字 + 内边距）更高时框跟着长，避免第二行被裁掉半行。
  */
 @Composable
 internal fun EmptyTerminal(
@@ -331,6 +518,7 @@ internal fun EmptyTerminal(
     height: Dp,
     onClick: (() -> Unit)? = null,
     hint: String? = null,
+    mainText: String = "> no links registered",
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -340,7 +528,7 @@ internal fun EmptyTerminal(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(height)
+            .heightIn(min = height)
             .background(if (active) style.accent.copy(alpha = 0.05f) else Color.Transparent)
             .border(
                 1.dp,
@@ -361,14 +549,14 @@ internal fun EmptyTerminal(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                "> no links registered",
-                fontSize = 12.sp,
+                mainText,
+                fontSize = 13.sp,
                 fontFamily = FontFamily.Monospace,
                 color = style.muted
             )
             Text(
                 hintText,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 color = if (onClick != null) style.accent.copy(alpha = 0.8f) else style.muted.copy(alpha = 0.7f)
             )
@@ -382,3 +570,28 @@ internal fun EmptyTerminal(
  * 编辑器里的只读输出面板、密码弹窗都是 Swing 自绘，靠这个保持与 Compose 界面同一套调色板。
  */
 internal fun Color.toAwt(): java.awt.Color = java.awt.Color(toArgb(), true)
+
+/**
+ * Swing 面板里的终端风格按钮：`[ LABEL ]`，与 Compose 的 [ActionText] 同一套语法。
+ *
+ * 不用 JButton：IDE 的按钮 LAF 会强制画成蓝色圆角胶囊，与磷光终端风格冲突。
+ * 这里用自绘 JLabel，等宽字体、荧光色、直角留白，点击交给 [onClick]。
+ */
+internal fun terminalAction(
+    label: String,
+    style: Style,
+    color: Color = style.accent,
+    onClick: () -> Unit,
+): JComponent = JLabel("[ $label ]").apply {
+    font = Font(Font.MONOSPACED, Font.PLAIN, 11)
+    foreground = color.toAwt()
+    background = style.background.toAwt()
+    isOpaque = true
+    border = BorderFactory.createEmptyBorder(4, 6, 4, 6)
+    cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+    addMouseListener(object : MouseAdapter() {
+        override fun mouseClicked(event: MouseEvent?) {
+            if (event?.button == MouseEvent.BUTTON1) onClick()
+        }
+    })
+}

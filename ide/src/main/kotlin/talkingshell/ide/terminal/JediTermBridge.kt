@@ -4,7 +4,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import org.jetbrains.plugins.terminal.TerminalToolWindowManager
-import talkingshell.ide.ssh.SshShellSession
+import talkingshell.ide.ssh.ShellSession
 import java.awt.Dimension
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
@@ -31,7 +31,7 @@ internal object JediTermBridge {
     private const val TTY_CONNECTOR = "com.jediterm.terminal.TtyConnector"
 
     /** 创建终端组件并接通 [session]；调用方负责在释放时调用 [dispose]。 */
-    fun create(project: Project, session: SshShellSession, parent: Disposable): JComponent {
+    fun create(project: Project, session: ShellSession, parent: Disposable): JComponent {
         val loader = TerminalToolWindowManager::class.java.classLoader
 
         val widgetClass = Class.forName(WIDGET, true, loader)
@@ -91,8 +91,8 @@ internal object JediTermBridge {
         }
     }
 
-    /** TtyConnector 的动态实现：读写直接落到 SSH 通道上。 */
-    private class TtyHandler(private val session: SshShellSession) : InvocationHandler {
+    /** TtyConnector 的动态实现：读写直接落到 shell 的 PTY 上。 */
+    private class TtyHandler(private val session: ShellSession) : InvocationHandler {
 
         override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? =
             when (method.name) {
@@ -125,7 +125,7 @@ internal object JediTermBridge {
                 else -> null
             }
 
-        private fun resize(session: SshShellSession, target: Any?) {
+        private fun resize(session: ShellSession, target: Any?) {
             when {
                 target == null -> Unit
                 target is Dimension -> session.resizeFromPixels(target.width, target.height)

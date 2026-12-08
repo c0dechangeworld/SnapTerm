@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,7 +39,9 @@ import org.jetbrains.jewel.bridge.JewelToolWindowComposePanel
 import org.jetbrains.jewel.foundation.ExperimentalJewelApi
 import org.jetbrains.jewel.ui.component.Text
 import talkingshell.core.model.Connection
+import talkingshell.core.model.ModelProfile
 import java.awt.Dimension
+import javax.swing.Action
 import javax.swing.JComponent
 
 /**
@@ -55,16 +58,16 @@ class SettingsDialog(project: Project) : DialogWrapper(project) {
 
     init {
         title = "设置"
-        setOKButtonText("关闭")
         init()
     }
 
-    override fun createActions() = arrayOf(okAction)
+    /** 不用平台自带的蓝色圆角按钮：关闭动作放在内容底部的 [ CLOSE ] 上。 */
+    override fun createActions(): Array<Action> = emptyArray()
 
     override fun createCenterPanel(): JComponent = JewelToolWindowComposePanel {
-        SettingsContent(ownerProject)
+        SettingsContent(ownerProject, onClose = { doOKAction() })
     }.apply {
-        preferredSize = Dimension(760, 600)
+        preferredSize = Dimension(800, 640)
     }
 }
 
@@ -75,27 +78,69 @@ private enum class SettingsSection(val code: String, val title: String, val capt
     LINKS("04", "LINKS", "saved targets and registry maintenance");
 }
 
+/** 模型库选项；未知值（含迁移进来的自定义库）归到 CUSTOM，避免静默改成别的 provider。 */
+private enum class LibraryOption(val id: String, val label: String) {
+    OpenAI("openai", "openai"),
+    Anthropic("anthropic", "anthropic"),
+    Ollama("ollama", "ollama"),
+    Custom("custom", "custom");
+
+    companion object {
+        fun from(id: String): LibraryOption =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Custom
+
+        val knownIds: Set<String> = entries.map { it.id }.toSet()
+    }
+}
+
 @Composable
-private fun SettingsContent(project: Project) {
+private fun SettingsContent(project: Project, onClose: () -> Unit) {
     val style = terminalStyle()
     val connections = ConnectionsUiState.connections
+    val profiles = TalkingShellSettings.modelProfiles
 
     var section by remember { mutableStateOf(SettingsSection.APPEARANCE) }
 
     var tabName by remember { mutableStateOf(TalkingShellSettings.defaultTabName) }
     var portText by remember { mutableStateOf(TalkingShellSettings.defaultPort.toString()) }
 
-    // 模型设置：文本字段即时落盘；api key 走凭据库，只读一次后由本地状态持有
-    var library by remember { mutableStateOf(TalkingShellSettings.modelLibrary) }
-    var modelName by remember { mutableStateOf(TalkingShellSettings.modelName) }
-    var baseUrl by remember { mutableStateOf(TalkingShellSettings.modelBaseUrl) }
-    var apiKey by remember { mutableStateOf(TalkingShellSettings.loadApiKey()) }
+    // 模型配置：api key 只从异步缓存读取，EDT 不碰凭据库；未保存时才用本地草稿覆盖
+    val apiKeys = TalkingShellSettings.apiKeyCache
+    var selectedProfileId by remember {
+        mutableStateOf(TalkingShellSettings.activeModelId ?: profiles.firstOrNull()?.id)
+    }
+    var apiKey by remember { mutableStateOf(apiKeys[selectedProfileId].orEmpty()) }
+    var keyDirty by remember { mutableStateOf(false) }
     var revealKey by remember { mutableStateOf(false) }
     var keySaved by remember { mutableStateOf(false) }
+    // 模型的输入框默认收起，只有 + NEW / COPY / EDIT 时才展开
+    var modelEditorOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(selectedProfileId, apiKeys) {
+        if (!keyDirty) apiKey = apiKeys[selectedProfileId].orEmpty()
+    }
+
+    fun selectProfile(id: String?) {
+        selectedProfileId = id
+        apiKey = apiKeys[id].orEmpty()
+        keyDirty = false
+        revealKey = false
+        keySaved = false
+    }
+
+    val selectedProfile = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+    val activeProfile = TalkingShellSettings.activeModelProfile
+    val activeApiKey = if (activeProfile?.id == selectedProfile?.id) {
+        apiKey
+    } else {
+        TalkingShellSettings.apiKeyFor(activeProfile?.id)
+    }
+    val modelReady = TalkingShellSettings.isModelConfigured(activeProfile, activeApiKey)
+    val modelStatus = "${profiles.size} SAVED · ${if (modelReady) "READY" else "UNSET"}"
+
     // IDE 编辑器配色是否已被切换成磷光风格
     var editorThemeApplied by remember { mutableStateOf(PhosphorEditorTheme.isApplied()) }
 
-    val modelReady = TalkingShellSettings.isModelConfigured(apiKey)
     val onlineCount = connections.count { it.online }
 
     Column(
@@ -132,18 +177,14 @@ private fun SettingsContent(project: Project) {
                 )
             }
             ActionText(
-                "RESET",
+                "RESET ALL",
                 style,
                 onClick = {
                     TalkingShellSettings.resetToDefaults()
                     tabName = TalkingShellSettings.defaultTabName
                     portText = TalkingShellSettings.defaultPort.toString()
-                    library = TalkingShellSettings.modelLibrary
-                    modelName = TalkingShellSettings.modelName
-                    baseUrl = TalkingShellSettings.modelBaseUrl
-                    apiKey = ""
-                    revealKey = false
-                    keySaved = false
+                    selectProfile(null)
+                    modelEditorOpen = false
                 },
                 color = style.muted
             )
@@ -158,11 +199,15 @@ private fun SettingsContent(project: Project) {
             SettingsNav(
                 style = style,
                 current = section,
-                modelReady = modelReady,
+                modelStatus = modelStatus,
                 onlineCount = onlineCount,
                 totalLinks = connections.size,
                 editorThemeApplied = editorThemeApplied,
-                onSelect = { section = it }
+                onSelect = {
+                    section = it
+                    // 离开 MODEL 分类就收起编辑器，下次进来保持默认收起
+                    if (it != SettingsSection.MODEL) modelEditorOpen = false
+                }
             )
 
             Column(
@@ -171,7 +216,7 @@ private fun SettingsContent(project: Project) {
                     .verticalScroll(rememberScrollState())
             ) {
                 val badge = when (section) {
-                    SettingsSection.MODEL -> if (modelReady) "READY" else "UNSET"
+                    SettingsSection.MODEL -> modelStatus
                     SettingsSection.LINKS -> "$onlineCount/$connections.size UP"
                     SettingsSection.APPEARANCE -> if (editorThemeApplied) "PHOSPHOR" else "IDE DEFAULT"
                     SettingsSection.TERMINAL -> null
@@ -203,29 +248,73 @@ private fun SettingsContent(project: Project) {
 
                     SettingsSection.MODEL -> ModelSettings(
                         style = style,
-                        library = library,
-                        onLibraryChange = {
-                            library = it.filterNot { ch -> ch == '\n' || ch == '\r' }
-                            TalkingShellSettings.updateModelLibrary(library.trim())
+                        profiles = profiles,
+                        activeId = TalkingShellSettings.activeModelId,
+                        selected = selectedProfile,
+                        editorOpen = modelEditorOpen,
+                        onSelect = {
+                            selectProfile(it)
+                            // 点列表只切换选中项，不进入编辑态
+                            modelEditorOpen = false
                         },
-                        modelName = modelName,
-                        onModelNameChange = {
-                            modelName = it.filterNot { ch -> ch == '\n' || ch == '\r' }
-                            TalkingShellSettings.updateModelName(modelName.trim())
+                        onNew = {
+                            val created = TalkingShellSettings.addModelProfile()
+                            selectProfile(created.id)
+                            modelEditorOpen = true
                         },
-                        baseUrl = baseUrl,
-                        onBaseUrlChange = {
-                            baseUrl = it.filterNot { ch -> ch == '\n' || ch == '\r' }
-                            TalkingShellSettings.updateModelBaseUrl(baseUrl.trim())
+                        onDuplicate = {
+                            selectedProfile?.let { current ->
+                                val copy = TalkingShellSettings.duplicateModelProfile(current.id)
+                                selectProfile(copy?.id)
+                                if (copy != null) modelEditorOpen = true
+                            }
+                        },
+                        onEdit = { if (selectedProfile != null) modelEditorOpen = true },
+                        onCloseEditor = { modelEditorOpen = false },
+                        onDelete = {
+                            selectedProfile?.let { current ->
+                                TalkingShellSettings.removeModelProfile(current.id)
+                                selectProfile(TalkingShellSettings.activeModelId)
+                                modelEditorOpen = false
+                            }
+                        },
+                        onSetActive = {
+                            selectedProfile?.let { current ->
+                                if (TalkingShellSettings.isModelConfigured(current, apiKey)) {
+                                    TalkingShellSettings.setActiveModelProfile(current.id)
+                                }
+                            }
+                        },
+                        onResetProfile = {
+                            selectedProfile?.let { current ->
+                                TalkingShellSettings.resetModelProfile(current.id)
+                                selectProfile(current.id)
+                            }
+                        },
+                        onNameChange = { value ->
+                            selectedProfile?.let { TalkingShellSettings.updateModelProfileName(it.id, value) }
+                        },
+                        onLibraryChange = { value ->
+                            selectedProfile?.let { TalkingShellSettings.updateModelLibrary(it.id, value) }
+                        },
+                        onModelNameChange = { value ->
+                            selectedProfile?.let { TalkingShellSettings.updateModelName(it.id, value) }
+                        },
+                        onBaseUrlChange = { value ->
+                            selectedProfile?.let { TalkingShellSettings.updateModelBaseUrl(it.id, value) }
                         },
                         apiKey = apiKey,
                         onApiKeyChange = {
                             apiKey = it.filterNot { ch -> ch == '\n' || ch == '\r' }
+                            keyDirty = true
                             keySaved = false
                         },
                         onApiKeySubmit = {
-                            TalkingShellSettings.saveApiKey(apiKey)
-                            keySaved = true
+                            selectedProfile?.let { current ->
+                                TalkingShellSettings.saveApiKey(current.id, apiKey)
+                                keyDirty = false
+                                keySaved = true
+                            }
                         },
                         revealKey = revealKey,
                         onToggleReveal = { revealKey = !revealKey },
@@ -261,6 +350,8 @@ private fun SettingsContent(project: Project) {
                 fontFamily = FontFamily.Monospace,
                 color = style.muted.copy(alpha = 0.7f)
             )
+            Spacer(Modifier.width(10.dp))
+            ActionText("CLOSE", style, onClick = onClose)
         }
     }
 }
@@ -270,7 +361,7 @@ private fun SettingsContent(project: Project) {
 private fun SettingsNav(
     style: Style,
     current: SettingsSection,
-    modelReady: Boolean,
+    modelStatus: String,
     onlineCount: Int,
     totalLinks: Int,
     editorThemeApplied: Boolean,
@@ -296,7 +387,7 @@ private fun SettingsNav(
             val selected = item == current
             val status = when (item) {
                 SettingsSection.APPEARANCE -> if (editorThemeApplied) "PHOSPHOR" else null
-                SettingsSection.MODEL -> if (modelReady) "READY" else "UNSET"
+                SettingsSection.MODEL -> modelStatus
                 SettingsSection.LINKS -> "$onlineCount/$totalLinks UP"
                 SettingsSection.TERMINAL -> null
             }
@@ -513,11 +604,21 @@ private fun TerminalSettings(
 @Composable
 private fun ModelSettings(
     style: Style,
-    library: String,
+    profiles: List<ModelProfile>,
+    activeId: String?,
+    selected: ModelProfile?,
+    editorOpen: Boolean,
+    onSelect: (String) -> Unit,
+    onNew: () -> Unit,
+    onDuplicate: () -> Unit,
+    onEdit: () -> Unit,
+    onCloseEditor: () -> Unit,
+    onDelete: () -> Unit,
+    onSetActive: () -> Unit,
+    onResetProfile: () -> Unit,
+    onNameChange: (String) -> Unit,
     onLibraryChange: (String) -> Unit,
-    modelName: String,
     onModelNameChange: (String) -> Unit,
-    baseUrl: String,
     onBaseUrlChange: (String) -> Unit,
     apiKey: String,
     onApiKeyChange: (String) -> Unit,
@@ -526,64 +627,315 @@ private fun ModelSettings(
     onToggleReveal: () -> Unit,
     keySaved: Boolean,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SettingsGroup("PROVIDER", style) {
-            SettingField(
-                label = "library",
-                value = library,
-                onValueChange = onLibraryChange,
-                placeholder = "openai / anthropic / ollama",
-                style = style
-            )
-            SettingField(
-                label = "model",
-                value = modelName,
-                onValueChange = onModelNameChange,
-                placeholder = "gpt-4o-mini",
-                style = style
-            )
-            SettingField(
-                label = "base url",
-                value = baseUrl,
-                onValueChange = onBaseUrlChange,
-                placeholder = "https://api.openai.com/v1",
-                style = style
-            )
-        }
+    val canActivate = selected != null && TalkingShellSettings.isModelConfigured(selected, apiKey)
 
-        SettingsGroup("CREDENTIALS", style) {
-            SettingField(
-                label = "api key",
-                value = apiKey,
-                onValueChange = onApiKeyChange,
-                onSubmit = { onApiKeySubmit() },
-                placeholder = "sk-... · enter to store",
-                style = style,
-                visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation()
-            ) {
-                ActionText(
-                    if (revealKey) "HIDE" else "SHOW",
-                    style,
-                    onClick = onToggleReveal,
-                    modifier = Modifier.align(Alignment.CenterVertically),
-                    color = style.muted
-                )
-                ActionText(
-                    "SAVE",
-                    style,
-                    onClick = onApiKeySubmit,
-                    modifier = Modifier.align(Alignment.CenterVertically)
-                )
-            }
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Spacer(Modifier.width(76.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingsGroup("MODELS", style) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (keySaved) "// api key stored in IDE keyring"
-                    else "// api key lives in the IDE keyring, never in config files",
+                    "saved · ${profiles.size}",
+                    modifier = Modifier.weight(1f),
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = if (keySaved) style.accent.copy(alpha = 0.85f) else style.muted.copy(alpha = 0.75f)
+                    color = style.muted
                 )
+                ActionText("+ NEW", style, onClick = onNew)
+                Spacer(Modifier.width(4.dp))
+                ActionText(
+                    "COPY",
+                    style,
+                    onClick = onDuplicate,
+                    color = if (selected != null) style.accent else style.muted
+                )
+                Spacer(Modifier.width(4.dp))
+                ActionText(
+                    if (editorOpen) "DONE" else "EDIT",
+                    style,
+                    onClick = { if (editorOpen) onCloseEditor() else onEdit() },
+                    color = if (editorOpen || selected != null) style.accent else style.muted
+                )
+                Spacer(Modifier.width(4.dp))
+                ActionText(
+                    "DEL",
+                    style,
+                    onClick = onDelete,
+                    color = if (selected != null) style.danger else style.muted
+                )
+            }
+
+            if (profiles.isEmpty()) {
+                Text(
+                    "> no models saved",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = style.muted
+                )
+                Text(
+                    "// [ + NEW ] to create one",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = style.muted.copy(alpha = 0.75f)
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(116.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    profiles.forEachIndexed { index, profile ->
+                        val isSelected = profile.id == selected?.id
+                        val isActive = profile.id == activeId
+                        val ready = TalkingShellSettings.isModelConfigured(
+                            profile,
+                            TalkingShellSettings.apiKeyFor(profile.id)
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isSelected) style.accent.copy(alpha = 0.08f) else Color.Transparent)
+                                .border(
+                                    1.dp,
+                                    if (isSelected) style.accent.copy(alpha = 0.7f) else style.border,
+                                    RectangleShape
+                                )
+                                .clickable { onSelect(profile.id) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (isSelected) "»" else (index + 1).toString().padStart(2, '0'),
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isSelected) style.accent else style.muted
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                profile.name.ifBlank { "(unnamed)" },
+                                modifier = Modifier.weight(1f),
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                color = style.primary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "${profile.library.ifBlank { "?" }}/${profile.model.ifBlank { "?" }}",
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = style.muted
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            if (isActive) {
+                                Text(
+                                    "[ ACTIVE ]",
+                                    fontSize = 9.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = style.accent
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(
+                                if (ready) "READY" else "UNSET",
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (ready) style.accent.copy(alpha = 0.85f) else style.muted
+                            )
+                        }
+                    }
+                }
+            }
+
+            when {
+                // 编辑态：展开 name 输入框与下方 PROVIDER / CREDENTIALS 分组
+                selected != null && editorOpen -> {
+                    TerminalRule(style)
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        FieldLabel("name", style, width = 76.dp)
+                        TerminalInputField(
+                            value = selected.name,
+                            onValueChange = onNameChange,
+                            onSubmit = { },
+                            style = style,
+                            modifier = Modifier.weight(1f),
+                            placeholder = "work-gpt",
+                            maxHeight = 32.dp,
+                            singleLine = true
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        ActionText(
+                            if (activeId == selected.id) "ACTIVE" else "SET ACTIVE",
+                            style,
+                            onClick = onSetActive,
+                            color = when {
+                                activeId == selected.id -> style.muted
+                                canActivate -> style.accent
+                                else -> style.muted
+                            }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.width(76.dp))
+                        Text(
+                            if (canActivate) "// editing: ${selected.name} · [ ACTIVE ] in use"
+                            else "// fill provider + api key before SET ACTIVE",
+                            modifier = Modifier.weight(1f),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = style.muted.copy(alpha = 0.8f)
+                        )
+                        ActionText("RESET", style, onClick = onResetProfile, color = style.muted)
+                    }
+                }
+
+                // 默认收起：只展示选中项摘要，不渲染任何输入框
+                selected != null -> {
+                    val ready = TalkingShellSettings.isModelConfigured(
+                        selected, TalkingShellSettings.apiKeyFor(selected.id)
+                    )
+                    TerminalRule(style)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "» ${selected.name.ifBlank { "(unnamed)" }}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = style.primary
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "${selected.library.ifBlank { "?" }}/${selected.model.ifBlank { "?" }}",
+                            modifier = Modifier.weight(1f),
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = style.muted
+                        )
+                        Text(
+                            if (ready) "READY" else "UNSET",
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (ready) style.accent.copy(alpha = 0.85f) else style.muted
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        if (activeId == selected.id) {
+                            Text(
+                                "[ ACTIVE ]",
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = style.accent
+                            )
+                        } else {
+                            ActionText(
+                                "SET ACTIVE",
+                                style,
+                                onClick = onSetActive,
+                                color = if (canActivate) style.accent else style.muted
+                            )
+                        }
+                    }
+                    Text(
+                        "// fields hidden · [ EDIT ] to modify, [ + NEW ] to add one",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = style.muted.copy(alpha = 0.75f)
+                    )
+                }
+
+                profiles.isNotEmpty() -> {
+                    Text(
+                        "// no model selected · [ + NEW ] to create one",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = style.muted.copy(alpha = 0.75f)
+                    )
+                }
+            }
+        }
+
+        if (selected != null && editorOpen) {
+            SettingsGroup("PROVIDER", style) {
+                val libraryOption = LibraryOption.from(selected.library)
+                val customLibrary = if (selected.library in LibraryOption.knownIds) "" else selected.library
+                OptionSelector(
+                    label = "library",
+                    style = style,
+                    options = LibraryOption.entries.map { it.label },
+                    selectedIndex = LibraryOption.entries.indexOf(libraryOption)
+                ) { index ->
+                    onLibraryChange(LibraryOption.entries[index].id)
+                }
+                if (libraryOption == LibraryOption.Custom) {
+                    SettingField(
+                        label = "custom id",
+                        value = customLibrary,
+                        onValueChange = onLibraryChange,
+                        placeholder = "e.g. azure-openai",
+                        style = style
+                    )
+                }
+                SettingField(
+                    label = "model",
+                    value = selected.model,
+                    onValueChange = onModelNameChange,
+                    placeholder = "gpt-4o-mini",
+                    style = style
+                )
+                SettingField(
+                    label = "base url",
+                    value = selected.baseUrl,
+                    onValueChange = onBaseUrlChange,
+                    placeholder = "https://api.openai.com/v1",
+                    style = style
+                )
+            }
+
+            SettingsGroup("CREDENTIALS", style) {
+                SettingField(
+                    label = "api key",
+                    value = apiKey,
+                    onValueChange = onApiKeyChange,
+                    onSubmit = { onApiKeySubmit() },
+                    placeholder = "sk-... · enter to store",
+                    style = style,
+                    visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation()
+                ) {
+                    ActionText(
+                        if (revealKey) "HIDE" else "SHOW",
+                        style,
+                        onClick = onToggleReveal,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                        color = style.muted
+                    )
+                    ActionText(
+                        "SAVE",
+                        style,
+                        onClick = onApiKeySubmit,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Spacer(Modifier.width(76.dp))
+                    Text(
+                        if (keySaved) "// api key stored in IDE keyring: ${selected.name}"
+                        else "// api key lives in the IDE keyring, never in config files",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (keySaved) style.accent.copy(alpha = 0.85f) else style.muted.copy(alpha = 0.75f)
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Spacer(Modifier.width(76.dp))
+                    Text(
+                        "// copy keeps fields only · save this model's key separately",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = style.muted.copy(alpha = 0.7f)
+                    )
+                }
             }
         }
     }

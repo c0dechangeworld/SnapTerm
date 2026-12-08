@@ -54,7 +54,6 @@ class NewLinkDialog(project: Project) : DialogWrapper(project) {
 
     init {
         title = "新建连接"
-        setOKButtonText("创建")
         init()
         // 打开即把焦点放到第一个字段
         ApplicationManager.getApplication()?.invokeLater {

@@ -23,6 +23,7 @@ import org.jetbrains.jewel.bridge.JewelToolWindowComposePanel
 import org.jetbrains.jewel.foundation.ExperimentalJewelApi
 import org.jetbrains.jewel.ui.component.Text
 import java.awt.Dimension
+import javax.swing.Action
 import javax.swing.JComponent
 
 /**
@@ -37,21 +38,24 @@ class ConnectionManagerDialog(project: Project) : DialogWrapper(project) {
 
     init {
         title = "连接管理"
-        setOKButtonText("关闭")
         init()
     }
 
-    override fun createActions() = arrayOf(okAction)
+    /** 不用平台自带的蓝色圆角按钮：关闭动作放在内容底部的 [ CLOSE ] 上。 */
+    override fun createActions(): Array<Action> = emptyArray()
 
     override fun createCenterPanel(): JComponent = JewelToolWindowComposePanel {
-        ConnectionManagerContent(onNewLink = { NewLinkDialog(ownerProject).show() })
+        ConnectionManagerContent(
+            onNewLink = { NewLinkDialog(ownerProject).show() },
+            onClose = { doOKAction() }
+        )
     }.apply {
         preferredSize = Dimension(620, 430)
     }
 }
 
 @Composable
-private fun ConnectionManagerContent(onNewLink: () -> Unit) {
+private fun ConnectionManagerContent(onNewLink: () -> Unit, onClose: () -> Unit) {
     val style = terminalStyle()
     val connections = ConnectionsUiState.connections
 
@@ -125,6 +129,8 @@ private fun ConnectionManagerContent(onNewLink: () -> Unit) {
                 color = style.muted
             )
             ActionText("+ NEW LINK", style, onClick = onNewLink)
+            Spacer(Modifier.width(8.dp))
+            ActionText("CLOSE", style, onClick = onClose)
         }
     }
 }

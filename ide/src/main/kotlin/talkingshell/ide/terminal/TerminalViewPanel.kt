@@ -6,7 +6,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.JBUI
-import talkingshell.ide.ssh.SshShellSession
+import talkingshell.ide.ssh.ShellSession
 import talkingshell.ide.ui.ConnectionsUiState
 import talkingshell.ide.ui.PasswordPromptDialog
 import talkingshell.ide.ui.Style
@@ -37,7 +37,7 @@ internal class TerminalViewPanel(
     private val status = JLabel()
     private val terminalParent: Disposable = Disposer.newDisposable("TalkingShell terminal")
 
-    private var session: SshShellSession? = null
+    private var session: ShellSession? = null
     private var widget: JComponent? = null
 
     init {
@@ -70,7 +70,8 @@ internal class TerminalViewPanel(
             JediTermBridge.preload()
 
             val connected = runCatching {
-                SshShellSession(file.connection, file.name, file.connection.password).also { it.connect() }
+                // 用 resolvePassword() 的结果（可能是刚补录并保存到凭据库的密码），否则本次连接仍会缺密码
+                ShellSession(file.connection.copy(password = password), file.name, password).also { it.connect() }
             }
 
             ApplicationManager.getApplication().invokeLater {
@@ -90,7 +91,7 @@ internal class TerminalViewPanel(
         }
     }
 
-    private fun attachTerminal(shell: SshShellSession) {
+    private fun attachTerminal(shell: ShellSession) {
         val created = runCatching {
             JediTermBridge.create(project, shell, terminalParent)
         }.onFailure { LOG.info("TalkingShell: failed to create jedi term widget", it) }

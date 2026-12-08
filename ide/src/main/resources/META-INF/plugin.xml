@@ -41,6 +41,8 @@
                     icon="/icons/talkingshell.svg"/>
         <!-- 编辑器区里的只读输出标签页：命令从工具窗口发过来 -->
         <fileEditorProvider implementation="talkingshell.ide.terminal.TerminalSessionEditorProvider"/>
+        <!-- ReAct Agent 运行轨迹标签页：@模型名 + 问题触发 -->
+        <fileEditorProvider implementation="talkingshell.ide.agent.AgentPanelEditorProvider"/>
     </extensions>
 
     <actions>
