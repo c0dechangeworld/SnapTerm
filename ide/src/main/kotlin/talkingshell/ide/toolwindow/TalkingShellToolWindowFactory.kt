@@ -317,6 +317,7 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
                 ComposeSaveResult.Blank -> "// nothing to save"
                 ComposeSaveResult.Duplicate -> "// duplicate"
                 ComposeSaveResult.Full -> "// full · ${TalkingShellSettings.COMPOSE_PRESET_LIMIT} max, delete one"
+                ComposeSaveResult.Failed -> "// save failed · see idea.log"
             }
             composeActionTick++
         }
@@ -729,8 +730,11 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
                                             restore(preset)
                                         },
                                         onDelete = {
-                                            TalkingShellSettings.removeComposePreset(preset.id)
-                                            composeNotice = "// removed"
+                                            composeNotice = if (TalkingShellSettings.removeComposePreset(preset.id)) {
+                                                "// removed"
+                                            } else {
+                                                "// remove failed · see idea.log"
+                                            }
                                             composeActionTick++
                                         }
                                     )

@@ -54,15 +54,7 @@ internal object JediTermBridge {
             .apply { isAccessible = true }
             .invoke(widget, connector)
 
-        // 关掉光标闪烁：终端每闪一次就整块重绘，编辑器区面积大时这笔开销并不小
-        runCatching {
-            val panel = widgetClass.getMethod("getTerminalPanel").invoke(widget) ?: return@runCatching
-            panel.javaClass
-                .getMethod("setBlinkingPeriod", Int::class.javaPrimitiveType)
-                .apply { isAccessible = true }
-                .invoke(panel, 0)
-        }.onFailure { LOG.info("TalkingShell: cannot disable cursor blinking", it) }
-
+        // 保留 JediTerm 默认光标闪烁：把它设成 0 会让光标定住，看起来像终端卡死
         LOG.info("TalkingShell: jedi term widget started, ${session.name}")
         return widget as JComponent
     }

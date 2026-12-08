@@ -7,11 +7,13 @@ import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.diagnostic.Logger
 import talkingshell.core.model.ComposePreset
 import talkingshell.core.model.ModelProfile
 import talkingshell.core.persistence.ComposePresetCodec
 import talkingshell.core.persistence.ComposePresetStore
 import talkingshell.core.persistence.ModelProfileCodec
+import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,6 +24,7 @@ internal enum class ComposeSaveResult {
     Blank,
     Duplicate,
     Full,
+    Failed,
 }
 
 /** 界面主题基调：默认跟随 IDE，也可强制锁定为磷光深色或纸感浅色。 */
@@ -89,6 +92,9 @@ internal object TalkingShellSettings {
         ApplicationManager.getApplication()?.let { PropertiesComponent.getInstance() }
     }
 
+    /** 懒创建，避免 object 类初始化阶段访问平台服务。 */
+    private val log: Logger by lazy { Logger.getInstance(TalkingShellSettings::class.java) }
+
     private val portRange = 1..65535
 
     private val themeState by lazy {
@@ -104,28 +110,29 @@ internal object TalkingShellSettings {
     }
 
     /**
-     * compose 组合改成独立 TSV 文件（`<配置目录>/talkingshell/compose.tsv`），每次增删立即落盘。
+     * compose 组合存成独立 TSV 文件（`<配置目录>/talkingshell/compose.tsv`），每次增删同步 fsync + 原子替换。
      *
      * 之前存在 [PropertiesComponent] 里，那是 IDE 退出时才 flush 的内存属性：
      * 调试重启、崩溃、强杀进程都会把刚保存的组合丢掉。
      */
-    private val composeStore by lazy {
-        ComposePresetStore(PathManager.getConfigDir().resolve("talkingshell").resolve("compose.tsv"))
+    private val composeFile: Path by lazy {
+        PathManager.getConfigDir().resolve("talkingshell").resolve("compose.tsv")
     }
+
+    private val composeStore by lazy { ComposePresetStore(composeFile) }
 
     /** 首页 compose 分区保存的 target/action 组合。 */
     private val composePresetState by lazy { mutableStateOf(loadComposePresets()) }
 
     private fun loadComposePresets(): List<ComposePreset> {
-        val fromFile = composeStore.load()
-        if (fromFile.isNotEmpty()) return fromFile
+        // 文件已存在即代表新存储生效：哪怕内容为空（用户删光了），也不能再从旧属性里复活数据
+        if (composeStore.exists()) return composeStore.load()
 
         // 首次升级：把旧属性里的组合搬到文件，搬完清掉属性，避免下次又“复活”旧数据
         val legacy = ComposePresetCodec.decode(
             properties?.getValue(LEGACY_KEY_COMPOSE_PRESETS, "").orEmpty()
         )
-        if (legacy.isNotEmpty()) {
-            composeStore.save(legacy)
+        if (legacy.isNotEmpty() && persistComposePresets(legacy)) {
             properties?.unsetValue(LEGACY_KEY_COMPOSE_PRESETS)
         }
         return legacy
@@ -212,6 +219,7 @@ internal object TalkingShellSettings {
      *
      * 顺序是先判空、再去重、最后判上限：已经存在的组合在原位重存仍然只是 Duplicate，
      * 不会因为存满而让用户误以为需要删一条才能“重存”。
+     * 先落盘再改内存：写失败时界面不会显示一条其实没保存的组合。
      */
     fun saveComposePreset(
         targetTokens: List<String>,
@@ -232,22 +240,30 @@ internal object TalkingShellSettings {
         if (current.any { it.copy(id = "") == candidate }) return ComposeSaveResult.Duplicate
         if (current.size >= COMPOSE_PRESET_LIMIT) return ComposeSaveResult.Full
 
-        composePresetState.value = listOf(candidate.copy(id = newComposePresetId(current))) + current
-        persistComposePresets()
+        val updated = listOf(candidate.copy(id = newComposePresetId(current))) + current
+        if (!persistComposePresets(updated)) return ComposeSaveResult.Failed
+        composePresetState.value = updated
         return ComposeSaveResult.Saved
     }
 
-    fun removeComposePreset(id: String) {
+    /** 删除同样先落盘；返回 false 时界面保持不变，避免「看着删了，重启又回来」。 */
+    fun removeComposePreset(id: String): Boolean {
         val current = composePresetState.value
         val updated = current.filterNot { it.id == id }
-        if (updated.size == current.size) return
+        if (updated.size == current.size) return true
+        if (!persistComposePresets(updated)) return false
         composePresetState.value = updated
-        persistComposePresets()
+        return true
     }
 
-    private fun persistComposePresets() {
-        composeStore.save(composePresetState.value)
-    }
+    private fun persistComposePresets(presets: List<ComposePreset>): Boolean =
+        runCatching {
+            composeStore.save(presets)
+            true
+        }.getOrElse { error ->
+            log.warn("Failed to persist compose presets to $composeFile", error)
+            false
+        }
 
     private fun newComposePresetId(current: List<ComposePreset>): String {
         val used = current.mapTo(mutableSetOf()) { it.id }
