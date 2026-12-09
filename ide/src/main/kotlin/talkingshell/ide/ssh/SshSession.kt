@@ -5,6 +5,7 @@ import org.apache.sshd.client.SshClient
 import org.apache.sshd.client.channel.ClientChannelEvent
 import org.apache.sshd.client.session.ClientSession
 import talkingshell.core.model.Connection
+import java.io.IOException
 import java.io.OutputStream
 import java.time.Duration
 import java.util.EnumSet
@@ -46,7 +47,11 @@ internal class SshSession(
 
         try {
             channel.open().verify(TIMEOUT)
-            channel.waitFor(EnumSet.of(ClientChannelEvent.CLOSED), Long.MAX_VALUE)
+            val events = channel.waitFor(EnumSet.of(ClientChannelEvent.CLOSED), TIMEOUT.toMillis())
+            if (ClientChannelEvent.CLOSED !in events) {
+                // 有限超时：命令挂起时不能无限持有 lock，否则 close() 会死锁
+                throw IOException("ssh command timed out: $command")
+            }
             return channel.exitStatus ?: -1
         } finally {
             runCatching { channel.close(true) }
@@ -84,13 +89,45 @@ internal class SshSession(
 
     private class SinkOutputStream(private val sink: (String) -> Unit) : OutputStream() {
 
+        /** 未凑成完整 UTF-8 字符的字节；跨 write 调用保留，避免多字节字符被拆开解码。 */
+        private var pending = ByteArray(0)
+
         override fun write(b: Int) {
-            sink(String(byteArrayOf(b.toByte()), Charsets.UTF_8))
+            append(byteArrayOf(b.toByte()), 0, 1)
         }
 
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (len <= 0) return
-            sink(String(b, off, len, Charsets.UTF_8))
+            append(b, off, len)
+        }
+
+        /** 两种 write 都走这里，保证累积缓冲与整块写入的顺序一致。 */
+        private fun append(bytes: ByteArray, off: Int, len: Int) {
+            val merged = ByteArray(pending.size + len)
+            System.arraycopy(pending, 0, merged, 0, pending.size)
+            System.arraycopy(bytes, off, merged, pending.size, len)
+
+            // 找出前缀中完整 UTF-8 字符的边界；不足一个字符的尾巴留到下次
+            var complete = 0
+            while (complete < merged.size) {
+                val first = merged[complete].toInt() and 0xFF
+                val charLen = when {
+                    first < 0x80 -> 1
+                    first in 0xC2..0xDF -> 2
+                    first in 0xE0..0xEF -> 3
+                    first in 0xF0..0xF4 -> 4
+                    else -> 1 // 非法前导字节：按 1 字节推进，避免卡住后续输出
+                }
+                if (complete + charLen > merged.size) break
+                complete += charLen
+            }
+
+            if (complete > 0) {
+                sink(String(merged, 0, complete, Charsets.UTF_8))
+                pending = merged.copyOfRange(complete, merged.size)
+            } else {
+                pending = merged
+            }
         }
     }
 

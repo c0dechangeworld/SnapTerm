@@ -37,7 +37,7 @@ internal object AgentRunner {
         tool: AgentTool,
         onStep: (AgentStep) -> Unit,
         isCancelled: () -> Boolean,
-        confirm: (command: String) -> String? = { it },
+        confirm: ((command: String) -> String?)? = null,
     ): AgentResult {
         // 运行在后台线程：缓存未命中时允许阻塞读一次，并回填给 UI 使用
         val apiKey = TalkingShellSettings.apiKeyForRun(request.profile.id)

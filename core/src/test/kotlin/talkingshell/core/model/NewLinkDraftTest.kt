@@ -53,4 +53,27 @@ class NewLinkDraftTest {
         val connection = NewLinkDraft(host = "10.0.0.5", port = "22").toConnection(id = "id-2")
         assertEquals("10.0.0.5", connection.name)
     }
+
+    @Test
+    fun `local draft needs neither host nor port`() {
+        assertNull(NewLinkDraft(protocol = ConnectionProtocol.LOCAL).errorOrNull())
+    }
+
+    @Test
+    fun `local draft maps to local connection with default name`() {
+        val connection = NewLinkDraft(protocol = ConnectionProtocol.LOCAL)
+            .toConnection(id = "id-local")
+
+        assertEquals(ConnectionProtocol.LOCAL, connection.protocol)
+        assertEquals("local", connection.name)
+        assertEquals("local", connection.endpoint)
+        assertEquals("", connection.password)
+    }
+
+    @Test
+    fun `local draft keeps custom name`() {
+        val connection = NewLinkDraft(protocol = ConnectionProtocol.LOCAL, name = "  my-mac  ")
+            .toConnection(id = "id-local")
+        assertEquals("my-mac", connection.name)
+    }
 }

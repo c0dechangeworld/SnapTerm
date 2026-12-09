@@ -11,18 +11,22 @@ object AgentCommandGuard {
 
     private val blockedPatterns = listOf(
         Regex("""(?i)(^|[;&|]\s*)(sudo\s+)?rm\s+-[a-z]*[rf][a-z]*\s+/(?:\s|$|;)"""),
+        Regex("""(?i)(^|[;&|]\s*)(sudo\s+)?rm\s+-[a-z]*[rf][a-z]*\s+/(etc|var|usr|bin|sbin|lib|home|root|System|Applications)(?:/|\s|$|;)"""),
         Regex("""(?i)\bmkfs(\.\w+)?\s+"""),
         Regex("""(?i)\bdd\s+if=.*\bof=/dev/"""),
         Regex("""(?i)\b(shutdown|reboot|halt|poweroff)\b"""),
         Regex("""(?i)\bchmod\s+-R\s+777\s+/(?:\s|$)"""),
         Regex("""(?i):\s*\(\s*\)\s*\{\s*\|"""),
-        Regex("""(?i)\b(curl|wget)\b[^\n|]*\|\s*(sh|bash)\b"""),
+        Regex("""(?i)\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(?:/bin/|/usr/bin/)?(sh|bash)\b"""),
     )
 
     /** 返回非空字符串表示拒绝执行，内容是给模型看的中文原因。 */
     fun reject(command: String): String? {
         val clean = command.trim()
         if (clean.isEmpty()) return "命令为空，请重新给出一条 shell 命令。"
+        if (clean.contains('\n') || clean.contains('\r')) {
+            return "命令必须是单行；叙述文字请写在 Thought 或 Final Answer 里，不要放进 Action Input。"
+        }
         if (clean.length > MAX_COMMAND_LENGTH) return "命令过长（上限 $MAX_COMMAND_LENGTH 字符），请拆成多条。"
         blockedPatterns.firstOrNull { it.containsMatchIn(clean) }?.let {
             return "安全策略拒绝执行该破坏性命令；请改用只读排查命令。"
@@ -35,11 +39,11 @@ object AgentCommandGuard {
         "ls", "ll", "la", "pwd", "whoami", "id", "date", "uptime", "df", "du", "free",
         "ps", "top", "htop", "uname", "hostname", "env", "printenv", "echo", "printf",
         "wc", "sort", "uniq", "cut", "tr", "stat", "ss", "netstat", "ip", "ifconfig",
-        "journalctl", "which", "whereis", "type", "test", "true", "false", "awk", "sed",
+        "journalctl", "which", "whereis", "type", "test", "true", "false",
         "sleep", "clear",
     )
     private val redirection = Regex("""(?<!2)>|&>""")
-    private val findMutation = Regex("""(?i)(-delete\b|-exec\b)""")
+    private val findMutation = Regex("""(?i)(-delete\b|-exec(?:dir)?\b)""")
     private val httpMutation = Regex("""(?i)(-X\s*(POST|PUT|PATCH|DELETE)\b|-d\b|--data\b|--post\b)""")
     private val sedMutation = Regex("""(?i)\bsed\s+[^\n]*-i\b""")
     private val statusOnly = Regex("""(?i)\s(status|is-active|is-enabled|list-units|cat|logs|ps|images|info|version|inspect)\b""")

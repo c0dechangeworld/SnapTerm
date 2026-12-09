@@ -1,5 +1,6 @@
 package talkingshell.ide.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -28,16 +30,16 @@ import com.intellij.openapi.ui.DialogWrapper
 import org.jetbrains.jewel.bridge.JewelToolWindowComposePanel
 import org.jetbrains.jewel.foundation.ExperimentalJewelApi
 import org.jetbrains.jewel.ui.component.Text
+import talkingshell.core.model.ConnectionProtocol
 import talkingshell.core.model.NewLinkDraft
 import java.awt.Dimension
 import javax.swing.Action
 import javax.swing.JComponent
 
 /**
- * 新建连接表单：目前只收主机地址、用户名、密码、端口四项。
+ * 新建连接表单：SSH 收主机 / 用户名 / 密码 / 端口，本机只收一个可选名称。
  *
- * 校验与转换都在 core 的 [NewLinkDraft] 里，UI 只负责收集字符串；
- * 端口默认值取设置里的 `defaultPort`。
+ * 校验与转换都在 core 的 [NewLinkDraft] 里，UI 只负责收集字符串与选择协议。
  */
 @OptIn(ExperimentalJewelApi::class)
 class NewLinkDialog(project: Project) : DialogWrapper(project) {
@@ -46,44 +48,51 @@ class NewLinkDialog(project: Project) : DialogWrapper(project) {
     private val userFocus = FocusRequester()
     private val passwordFocus = FocusRequester()
     private val portFocus = FocusRequester()
+    private val nameFocus = FocusRequester()
 
+    private var protocol by mutableStateOf(ConnectionProtocol.SSH)
     private var host by mutableStateOf("")
     private var user by mutableStateOf("")
     private var password by mutableStateOf("")
     private var port by mutableStateOf(TalkingShellSettings.defaultPort.toString())
+    private var name by mutableStateOf("")
 
     init {
         title = "新建连接"
         init()
-        // 打开即把焦点放到第一个字段
         ApplicationManager.getApplication()?.invokeLater {
             runCatching { hostFocus.requestFocus() }
         }
     }
 
-    /** 不要平台自带的 Cancel/创建 按钮：底部已经用 `[ CANCEL ] [ CREATE ]` 承载。 */
+    /** 不要平台自带的 Cancel/创建按钮：底部已经用 `[ CANCEL ] [ CREATE ]` 承载。 */
     override fun createActions(): Array<Action> = emptyArray()
 
     override fun createCenterPanel(): JComponent = JewelToolWindowComposePanel {
         NewLinkContent(
             style = terminalStyle(),
+            protocol = protocol,
+            onProtocolChange = { protocol = it },
             host = host,
             user = user,
             password = password,
             port = port,
+            name = name,
             onHostChange = { host = it },
             onUserChange = { user = it },
             onPasswordChange = { password = it },
             onPortChange = { input -> port = input.filter { it.isDigit() }.take(5) },
+            onNameChange = { name = it },
             hostFocus = hostFocus,
             userFocus = userFocus,
             passwordFocus = passwordFocus,
             portFocus = portFocus,
+            nameFocus = nameFocus,
             onCreate = { doOKAction() },
             onCancel = { doCancelAction() }
         )
     }.apply {
-        preferredSize = Dimension(540, 330)
+        preferredSize = Dimension(540, 380)
     }
 
     override fun doOKAction() {
@@ -96,27 +105,45 @@ class NewLinkDialog(project: Project) : DialogWrapper(project) {
         super.doOKAction()
     }
 
-    private fun draft() = NewLinkDraft(host = host, user = user, password = password, port = port)
+    private fun draft() = NewLinkDraft(
+        host = host,
+        user = user,
+        password = password,
+        port = port,
+        protocol = protocol,
+        name = name,
+    )
 }
 
 @Composable
 private fun NewLinkContent(
     style: Style,
+    protocol: ConnectionProtocol,
+    onProtocolChange: (ConnectionProtocol) -> Unit,
     host: String,
     user: String,
     password: String,
     port: String,
+    name: String,
     onHostChange: (String) -> Unit,
     onUserChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
     onPortChange: (String) -> Unit,
+    onNameChange: (String) -> Unit,
     hostFocus: FocusRequester,
     userFocus: FocusRequester,
     passwordFocus: FocusRequester,
     portFocus: FocusRequester,
+    nameFocus: FocusRequester,
     onCreate: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    LaunchedEffect(protocol) {
+        runCatching {
+            if (protocol == ConnectionProtocol.LOCAL) nameFocus.requestFocus() else hostFocus.requestFocus()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -144,7 +171,8 @@ private fun NewLinkContent(
                     BlinkingCursor(style)
                 }
                 Text(
-                    "ssh · host / user / password / port",
+                    if (protocol == ConnectionProtocol.LOCAL) "local · 直接操作本机，无需 host / port"
+                    else "ssh · host / user / password / port",
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = style.muted
@@ -154,43 +182,72 @@ private fun NewLinkContent(
 
         TerminalRule(style)
 
-        FormRow(
-            label = "host",
-            value = host,
-            onValueChange = onHostChange,
-            focusRequester = hostFocus,
-            onSubmit = { userFocus.requestFocus() },
-            style = style,
-            placeholder = "主机地址，如 10.0.0.12"
-        )
-        FormRow(
-            label = "user",
-            value = user,
-            onValueChange = onUserChange,
-            focusRequester = userFocus,
-            onSubmit = { passwordFocus.requestFocus() },
-            style = style,
-            placeholder = "用户名，如 root"
-        )
-        FormRow(
-            label = "password",
-            value = password,
-            onValueChange = onPasswordChange,
-            focusRequester = passwordFocus,
-            onSubmit = { portFocus.requestFocus() },
-            style = style,
-            placeholder = "密码",
-            visualTransformation = PasswordVisualTransformation()
-        )
-        FormRow(
-            label = "port",
-            value = port,
-            onValueChange = onPortChange,
-            focusRequester = portFocus,
-            onSubmit = onCreate,
-            style = style,
-            placeholder = TalkingShellSettings.DEFAULT_PORT.toString()
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FieldLabel("type", style, width = 76.dp)
+            ProtocolOption(
+                label = "SSH",
+                selected = protocol == ConnectionProtocol.SSH,
+                style = style,
+                onClick = { onProtocolChange(ConnectionProtocol.SSH) }
+            )
+            Spacer(Modifier.width(8.dp))
+            ProtocolOption(
+                label = "LOCAL",
+                selected = protocol == ConnectionProtocol.LOCAL,
+                style = style,
+                onClick = { onProtocolChange(ConnectionProtocol.LOCAL) }
+            )
+        }
+
+        if (protocol == ConnectionProtocol.LOCAL) {
+            FormRow(
+                label = "name",
+                value = name,
+                onValueChange = onNameChange,
+                focusRequester = nameFocus,
+                onSubmit = onCreate,
+                style = style,
+                placeholder = "可选，默认 local"
+            )
+        } else {
+            FormRow(
+                label = "host",
+                value = host,
+                onValueChange = onHostChange,
+                focusRequester = hostFocus,
+                onSubmit = { userFocus.requestFocus() },
+                style = style,
+                placeholder = "主机地址，如 10.0.0.12"
+            )
+            FormRow(
+                label = "user",
+                value = user,
+                onValueChange = onUserChange,
+                focusRequester = userFocus,
+                onSubmit = { passwordFocus.requestFocus() },
+                style = style,
+                placeholder = "用户名，如 root"
+            )
+            FormRow(
+                label = "password",
+                value = password,
+                onValueChange = onPasswordChange,
+                focusRequester = passwordFocus,
+                onSubmit = { portFocus.requestFocus() },
+                style = style,
+                placeholder = "密码",
+                visualTransformation = PasswordVisualTransformation()
+            )
+            FormRow(
+                label = "port",
+                value = port,
+                onValueChange = onPortChange,
+                focusRequester = portFocus,
+                onSubmit = onCreate,
+                style = style,
+                placeholder = TalkingShellSettings.DEFAULT_PORT.toString()
+            )
+        }
 
         Spacer(Modifier.weight(1f))
 
@@ -212,6 +269,23 @@ private fun NewLinkContent(
             ActionText("CREATE", style, onClick = onCreate)
         }
     }
+}
+
+@Composable
+private fun ProtocolOption(
+    label: String,
+    selected: Boolean,
+    style: Style,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = if (selected) "[ $label ]" else "  $label  ",
+        modifier = Modifier.clickable(onClick = onClick).padding(horizontal = 6.dp, vertical = 3.dp),
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        color = if (selected) style.accent else style.muted
+    )
 }
 
 @Composable

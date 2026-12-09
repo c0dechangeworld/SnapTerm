@@ -63,6 +63,16 @@ class ComposePresetCodecTest {
     }
 
     @Test
+    fun `corrupt huge count is rejected before allocating`() {
+        // 损坏记录里的 count 不能让 ArrayList 预分配出巨大数组
+        val raw = "compose-1\t999999999\ttoken"
+        assertTrue(ComposePresetCodec.decode(raw).isEmpty())
+
+        val exceeding = "compose-1\t10001\ttoken"
+        assertTrue(ComposePresetCodec.decode(exceeding).isEmpty())
+    }
+
+    @Test
     fun `blank and malformed lines are ignored`() {
         val raw = listOf(
             "compose-1\t1\tprod-web-01\t\t1\t@work-gpt\t检查磁盘",

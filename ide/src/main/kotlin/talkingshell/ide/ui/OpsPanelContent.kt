@@ -36,9 +36,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.jewel.ui.component.Text
 import talkingshell.core.model.Connection
+import talkingshell.core.model.ConnectionProtocol
 import talkingshell.core.telemetry.ContainerInfo
 import talkingshell.core.telemetry.DiskInfo
 import talkingshell.core.telemetry.SystemSnapshot
+import talkingshell.core.telemetry.TelemetrySource
+import talkingshell.ide.ops.LocalTelemetrySource
 import talkingshell.ide.ssh.HostKeyIssues
 import talkingshell.ide.ssh.SshTelemetrySource
 import java.awt.datatransfer.StringSelection
@@ -50,16 +53,16 @@ import java.time.format.DateTimeFormatter
 private val REFRESH_OPTIONS = listOf(1_000L to "1s", 5_000L to "5s", 10_000L to "10s", 0L to "PAUSE")
 private const val DEFAULT_INTERVAL_MS = 5_000L
 private const val HISTORY_SIZE = 40
-/** 标签页切走后，空闲超过这个时长就释放 SSH 会话，避免占用服务端资源。 */
+/** 标签页切走后，空闲超过这个时长就释放数据源（SSH 会话 / 本机采集器）。 */
 private const val IDLE_TIMEOUT_MS = 5 * 60 * 1_000L
 
 private val SAMPLED_FORMAT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
 
 /**
- * 编辑区运维面板：展示 SSH 采集到的真实系统快照。
+ * 编辑区运维面板：展示真实系统快照，目标可以是 SSH 主机，也可以是本机。
  *
- * 数据链路：`SshTelemetrySource`（ide）→ `SnapshotParser`（core）→ [SystemSnapshot] → 本组件。
+ * 数据链路：`SshTelemetrySource` / `LocalTelemetrySource`（ide）→ `SnapshotParser`（core）→ [SystemSnapshot] → 本组件。
  * 轮询间隔可选 1s / 5s / 10s / 暂停，手动 REFRESH 立即采样一次。
  */
 @Composable
@@ -77,8 +80,8 @@ internal fun OpsPanelContent(
     var sampling by remember { mutableStateOf(false) }
     var intervalMs by remember { mutableStateOf(DEFAULT_INTERVAL_MS) }
     var credential by remember(connection?.id) { mutableStateOf(savedPassword) }
-    // 复用一条 SSH 会话：面板存活期间不反复握手，关闭面板时释放
-    var source by remember(connection?.id) { mutableStateOf<SshTelemetrySource?>(null) }
+    // 复用一条数据源：SSH 复用会话，本机复用同一个采集器；关闭面板时释放
+    var source by remember(connection?.id) { mutableStateOf<TelemetrySource?>(null) }
     val loadHistory = remember { mutableStateListOf<Double>() }
     val scope = rememberCoroutineScope()
 
@@ -96,16 +99,17 @@ internal fun OpsPanelContent(
         try {
             var active = source
             if (active == null) {
-                var password = credential
-                if (password.isBlank()) {
-                    password = passwordProvider().orEmpty()
+                active = if (target.protocol == ConnectionProtocol.LOCAL) {
+                    LocalTelemetrySource()
+                } else {
+                    val password = credential
+                    if (password.isBlank()) {
+                        // 自动轮询不能弹模态框：只提示，等用户在 REFRESH 回调里输入
+                        errorText = "需要密码：点 REFRESH 输入，或重新保存连接密码"
+                        return
+                    }
+                    SshTelemetrySource(target, password)
                 }
-                if (password.isBlank()) {
-                    errorText = "需要密码：点 REFRESH 输入，或重新保存连接密码"
-                    return
-                }
-                credential = password
-                active = SshTelemetrySource(target, password)
                 source = active
             }
 
@@ -135,8 +139,8 @@ internal fun OpsPanelContent(
         }
     }
 
-    LaunchedEffect(connection?.endpoint, intervalMs, isVisible) {
-        // 标签页切走时停止轮询；5 分钟后由下面的 effect 释放会话
+    LaunchedEffect(connection?.id, intervalMs, isVisible) {
+        // 标签页切走时停止轮询；5 分钟后由下面的 effect 释放数据源
         if (connection == null || !isVisible) return@LaunchedEffect
         while (true) {
             sampleOnce()
@@ -170,13 +174,23 @@ internal fun OpsPanelContent(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Header(
-            subtitle = connection?.let { "ssh · ${it.endpoint}" } ?: "no target selected",
+            subtitle = connection?.let {
+                if (it.protocol == ConnectionProtocol.LOCAL) "local · ${it.name}" else "ssh · ${it.endpoint}"
+            } ?: "no target selected",
             busy = sampling,
             style = style,
-            onRefresh = { scope.launch { sampleOnce() } }
+            onRefresh = {
+                // 模态框必须在 EDT 上弹，不能在 LaunchedEffect 的协程里同步调用
+                if (connection != null && connection.protocol != ConnectionProtocol.LOCAL && credential.isBlank()) {
+                    passwordProvider()?.takeIf { it.isNotBlank() }?.let { credential = it }
+                }
+                scope.launch { sampleOnce() }
+            }
         )
 
+        val sourceLabel = if (connection?.protocol == ConnectionProtocol.LOCAL) "local" else "ssh"
         StatusLine(
+            sourceLabel = sourceLabel,
             snapshot = snapshot,
             errorText = errorText,
             releasedByIdle = releasedByIdle,
@@ -250,6 +264,7 @@ private fun Header(
 
 @Composable
 private fun StatusLine(
+    sourceLabel: String,
     snapshot: SystemSnapshot?,
     errorText: String?,
     releasedByIdle: Boolean,
@@ -257,15 +272,15 @@ private fun StatusLine(
     style: Style,
 ) {
     val text = when {
-        releasedByIdle -> "source: ssh · idle session released · 切回后自动重连"
+        releasedByIdle -> "source: $sourceLabel · idle session released · 切回后自动重连"
         errorText != null -> "! $errorText"
         snapshot != null -> buildString {
-            append("source: ssh · sampled ")
+            append("source: $sourceLabel · sampled ")
             append(SAMPLED_FORMAT.format(Instant.ofEpochMilli(snapshot.sampledAtMillis)))
             snapshot.latencyMillis?.let { append(" · latency ${it}ms") }
             if (sampling) append(" · refreshing…")
         }
-        else -> "source: ssh · connecting…"
+        else -> "source: $sourceLabel · connecting…"
     }
 
     Text(

@@ -117,7 +117,7 @@ internal fun AgentConsole(
         ) {
             if (steps.isEmpty()) {
                 Text(
-                    "// 在 action 里输入问题回车，这里会显示模型的深度思考与正文",
+                    "// 在 action 里输入问题回车，这里会显示问题、深度思考与正文",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = style.muted.copy(alpha = 0.8f)
@@ -126,6 +126,9 @@ internal fun AgentConsole(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     steps.forEachIndexed { index, step ->
                         when (step.kind) {
+                            // 用户这一轮提的问题：`$` 提示符，和编辑区手输命令同一套视觉语言
+                            AgentStepKind.USER -> QuestionBlock(step.text, style)
+
                             AgentStepKind.REASONING -> ReasoningBlock(
                                 text = step.text,
                                 style = style,
@@ -289,6 +292,27 @@ private fun formatDuration(millis: Long): String = when {
     millis < 1000L -> "${millis}ms"
     millis < 60_000L -> String.format(Locale.ROOT, "%.1fs", millis / 1000.0)
     else -> "${millis / 60_000L}m ${(millis % 60_000L) / 1000L}s"
+}
+
+/** 用户提问：`$` 提示符 + 问题原文，和编辑区的手输命令保持同一套终端符号。 */
+@Composable
+private fun QuestionBlock(text: String, style: Style) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Text(
+            "$",
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = style.accent,
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text,
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            color = style.primary,
+        )
+    }
 }
 
 /**

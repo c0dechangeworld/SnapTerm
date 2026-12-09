@@ -59,6 +59,22 @@ class ModelProfileCodecTest {
     }
 
     @Test
+    fun `carriage returns survive escaping`() {
+        // 裸 CR 经 PropertiesComponent 的 XML 存盘会被归一成 LF，记录会被截成两行
+        val profile = ModelProfile(
+            id = "model-1",
+            name = "win\r\nline",
+            library = "openai",
+            model = "a\rb",
+            baseUrl = "https://example.com/v1",
+        )
+        val raw = ModelProfileCodec.encode(listOf(profile))
+
+        assertTrue(!raw.contains('\r'))
+        assertEquals(profile, ModelProfileCodec.decode(raw).single())
+    }
+
+    @Test
     fun `empty input decodes to empty list`() {
         assertTrue(ModelProfileCodec.decode("").isEmpty())
         assertTrue(ModelProfileCodec.decode(ModelProfileCodec.encode(emptyList())).isEmpty())

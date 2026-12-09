@@ -124,7 +124,7 @@ object SnapshotParser {
             val used = parts[2].toLongOrNull() ?: return@mapNotNull null
             val available = parts[3].toLongOrNull() ?: return@mapNotNull null
             DiskInfo(
-                mount = parts[5],
+                mount = parts.drop(5).joinToString(" "),
                 totalKb = total,
                 usedKb = used,
                 availableKb = available

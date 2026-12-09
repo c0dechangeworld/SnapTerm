@@ -121,13 +121,15 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
                 user = "",
                 host = target,
                 port = TalkingShellSettings.defaultPort,
-                protocol = ConnectionProtocol.LOCAL
+                // 手写的未保存目标仍是 SSH 主机；降级成 LOCAL 会在本机执行却显示成远端目标
+                protocol = ConnectionProtocol.SSH
             )
 
-    private fun dispatch(project: Project, connection: Connection, action: String) {
+    /** 返回是否真正投递成功：Busy/Closed 时提交方要保留用户刚输入的问题。 */
+    private fun dispatch(project: Project, connection: Connection, action: String): Boolean {
         val target = connection.name
         val agent = AgentRunner.resolveActionToken(action)
-        when {
+        return when {
             agent != null -> {
                 val (profile, question) = agent
                 // 点 RUN 先备好登录态：凭据库里已存的密码自动填充，没有才问一次并记住。
@@ -136,20 +138,31 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
                 // 模型的深度思考与正文通过 AgentRunHub 回到右边工具窗口。
                 // 问题留空也放行：只打开/激活终端，用户可以自己敲命令，之后再接着提问。
                 when (AgentPanelOpener.open(project, target, ready, profile, question)) {
-                    AgentAskResult.Busy ->
+                    AgentAskResult.Busy -> {
                         notifyProblem(project, "上一轮还在跑，等它结束再提问。")
+                        false
+                    }
 
-                    AgentAskResult.Closed ->
+                    AgentAskResult.Closed -> {
                         notifyProblem(project, "终端会话已断开，请关闭该标签页后重新 RUN。")
+                        false
+                    }
 
-                    AgentAskResult.Accepted -> Unit
+                    AgentAskResult.Accepted -> true
                 }
             }
-            action.trim().startsWith("@") ->
+            action.trim().startsWith("@") -> {
                 notifyProblem(project, "未找到 action 中的模型，请从 actions 区点击模型行填入。")
-            SkillCatalog.resolve(action)?.id == SkillCatalog.ID_OPS_PANEL ->
+                false
+            }
+            SkillCatalog.resolve(action)?.id == SkillCatalog.ID_OPS_PANEL -> {
                 OpsPanelOpener.open(project, target)
-            else -> TerminalSessionRunner.open(project, connection, target, action)
+                true
+            }
+            else -> {
+                TerminalSessionRunner.open(project, connection, target, action)
+                true
+            }
         }
     }
 
@@ -176,7 +189,7 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
         project: Project,
         onOpenLinks: () -> Unit,
         onNewLink: () -> Unit,
-        onRunAction: (target: Connection, action: String) -> Unit,
+        onRunAction: (target: Connection, action: String) -> Boolean,
     ) {
         val style = terminalStyle()
         val connections = ConnectionsUiState.connections
@@ -284,11 +297,12 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
                     runSummary = summary
                 }
             }
-            val (lastRunId, replay, replaySummary) = hub.subscribe(listener)
-            currentRunId = lastRunId
-            runSummary = replaySummary
+            val snapshot = hub.subscribe(listener)
+            currentRunId = snapshot.runId
+            runSummary = snapshot.summary
+            agentRunning = snapshot.running
             agentSteps.clear()
-            agentSteps += replay
+            agentSteps += snapshot.steps
             try {
                 kotlinx.coroutines.awaitCancellation()
             } finally {
@@ -357,16 +371,15 @@ class TalkingShellToolWindowFactory : ToolWindowFactory {
                 targetMissing = true
             } else {
                 val actionSnapshot = actionValue
-                // 保留选中的模型与 target，只清空本次问题，方便接着提问。
                 // 问题留空也照常提交：打开/复用 Agent 终端，用户可以先自己敲命令。
-                action = ""
                 targetMissing = false
 
                 // 先交出焦点，再等一个事件循环去开标签页：
                 // macOS 输入法在焦点切换的同时还会向旧组件查询文本，顺序颠倒会触发 JDK 的 CInputMethod NPE。
                 focusManager.clearFocus()
                 ApplicationManager.getApplication().invokeLater {
-                    onRunAction(connection, actionSnapshot)
+                    // 只有真正投递成功才清空；Busy / Closed 时保留用户刚输入的问题
+                    if (onRunAction(connection, actionSnapshot)) action = ""
                     actionFocusRequester.requestFocus()
                 }
             }

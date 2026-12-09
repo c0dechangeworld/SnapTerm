@@ -79,6 +79,23 @@ class ConnectionCodecTest {
     }
 
     @Test
+    fun `local protocol survives round trip`() {
+        val connection = Connection(
+            id = "conn-local",
+            name = "local",
+            user = "",
+            host = "",
+            port = 0,
+            protocol = ConnectionProtocol.LOCAL,
+        )
+
+        val decoded = ConnectionCodec.decode(ConnectionCodec.encode(listOf(connection))).single()
+
+        assertEquals(ConnectionProtocol.LOCAL, decoded.protocol)
+        assertEquals("local", decoded.endpoint)
+    }
+
+    @Test
     fun `empty input decodes to empty list`() {
         assertTrue(ConnectionCodec.decode("").isEmpty())
         assertTrue(ConnectionCodec.decode(ConnectionCodec.encode(emptyList())).isEmpty())

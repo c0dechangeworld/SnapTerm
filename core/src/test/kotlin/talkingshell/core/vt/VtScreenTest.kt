@@ -91,6 +91,17 @@ class VtScreenTest {
     }
 
     @Test
+    fun `excessive csi repeat counts are capped`() {
+        val scroll = VtScreen(cols = 10, rows = 3)
+        scroll.write("line\u001B[999999999S\u001B[2J\u001B[HOK")
+        assertEquals("OK", scroll.text())
+
+        val insert = VtScreen(cols = 10, rows = 3)
+        insert.write("\u001B[999999999L\rOK")
+        assertEquals("OK", insert.text())
+    }
+
+    @Test
     fun `line count keeps history while snapshot is capped`() {
         val screen = VtScreen(cols = 10, rows = 2)
         screen.write("a\r\nb\r\nc\r\nd")

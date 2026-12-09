@@ -3,7 +3,7 @@ package talkingshell.core.persistence
 import talkingshell.core.model.ModelProfile
 
 /**
- * 模型配置的 TSV 序列化：一行一条，字段用 TAB 分隔，反斜杠 / TAB / 换行做转义。
+ * 模型配置的 TSV 序列化：一行一条，字段用 TAB 分隔，反斜杠 / TAB / 换行 / 回车做转义。
  *
  * 与 [ConnectionCodec] 同一套极简格式，便于 core 单独测试。
  * API key 不参与序列化——它由 ide 层放进 IDE 凭据库。
@@ -43,6 +43,8 @@ object ModelProfileCodec {
                 '\\' -> append("\\\\")
                 '\t' -> append("\\t")
                 '\n' -> append("\\n")
+                // \r 也要转义：属性值是 XML 文本，裸 CR 在存盘/读回时会被归一成 LF，记录会被截成两行
+                '\r' -> append("\\r")
                 else -> append(char)
             }
         }
@@ -56,6 +58,7 @@ object ModelProfileCodec {
                 when (val next = value[index + 1]) {
                     't' -> append('\t')
                     'n' -> append('\n')
+                    'r' -> append('\r')
                     '\\' -> append('\\')
                     else -> append(next)
                 }

@@ -23,7 +23,13 @@ data class Connection(
     val online: Boolean = false,
 ) {
 
-    /** 展示用的端点串，例如 `root@10.0.0.12:22`。 */
+    /** 展示用的端点串，例如 `root@10.0.0.12:22`；本机连接固定显示为 `local`。 */
     val endpoint: String
-        get() = if (user.isBlank()) "$host:$port" else "$user@$host:$port"
+        get() = if (protocol == ConnectionProtocol.LOCAL) {
+            "local"
+        } else if (user.isBlank()) {
+            "$host:$port"
+        } else {
+            "$user@$host:$port"
+        }
 }

@@ -1,5 +1,8 @@
 package talkingshell.core.vt
 
+/** CSI 重复次数上限：防止 ESC[999999999S 这类序列拖死渲染线程。 */
+private const val MAX_CSI_REPEAT = 10_000
+
 /**
  * 最小 VT 屏幕模型：只实现命令输出会用到的那部分 ECMA-48。
  *
@@ -136,7 +139,8 @@ class VtScreen(
             .map { it.takeWhile { c -> c.isDigit() } }
             .map { it.toIntOrNull() ?: 0 }
 
-        fun p(index: Int, fallback: Int = 1): Int = (params.getOrNull(index) ?: 0).let { if (it == 0) fallback else it }
+        fun p(index: Int, fallback: Int = 1): Int =
+            (params.getOrNull(index) ?: 0).let { if (it == 0) fallback else it }.coerceAtMost(MAX_CSI_REPEAT)
 
         when (final) {
             'm' -> applySgr(raw)

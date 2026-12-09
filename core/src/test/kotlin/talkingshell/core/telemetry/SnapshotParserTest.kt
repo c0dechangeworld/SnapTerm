@@ -101,6 +101,21 @@ class SnapshotParserTest {
     }
 
     @Test
+    fun `mount points with spaces are kept intact`() {
+        val spacedRaw = """
+            ###DF
+            Filesystem     1024-blocks  Used Available Capacity Mounted on
+            /dev/disk3s5    103080896 41232328  56621712      43% /Volumes/My Drive
+        """.trimIndent()
+
+        val disks = SnapshotParser.parse(spacedRaw, sampledAtMillis = 0L).disks
+
+        assertEquals(1, disks.size)
+        assertEquals("/Volumes/My Drive", disks.single().mount)
+        assertEquals(41232328L, disks.single().usedKb)
+    }
+
+    @Test
     fun `processes are parsed`() {
         assertEquals(2, snapshot.processes.size)
         assertEquals(812, snapshot.processes[0].pid)

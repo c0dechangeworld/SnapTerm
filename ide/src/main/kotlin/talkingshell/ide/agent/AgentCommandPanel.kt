@@ -124,8 +124,8 @@ private data class CommandLine(
 /**
  * Agent 标签页：只列命令与命令输出。
  *
- * 中间是一条命令清单（模型下发的 + 用户手输的按时间排列），列表末尾 `$` 输入框用于
- * 手动输入命令并在这条会话里执行；模型下发的命令会预填到这个输入框，
+ * 中间是一条命令清单（模型下发的 + 用户手输的按时间排列），列表末尾 `$` 输入框只用于
+ * 用户手输命令；模型下发的命令只出现在清单里，不会预填到输入框造成重复。
  * 清单里的命令也共用同一 `$` 起始列。顶部/底部保留目标、端点与运行状态。
  *
  * 一个目标只对应一个面板：后续提问复用同一条 shell、同一个标签页，
@@ -151,9 +151,6 @@ internal class AgentCommandPanel(
 
     /** 命令清单：模型下发的与人手输的按时间排列。 */
     private val commands = mutableStateListOf<CommandLine>()
-
-    /** 模型最近下发的命令（带 id 区分重复文本）：预填到输入框，和手输命令同一位置。 */
-    private val modelCommand = mutableStateOf<Pair<Long, String>?>(null)
 
     /** 是否有一轮推理或一条手输命令在跑；输入框据此禁用。 */
     private val busyState = mutableStateOf(false)
@@ -205,6 +202,10 @@ internal class AgentCommandPanel(
     /** 连接流程是否已经结束（成功或失败）：用来区分“还在连”与“连过又断了”。 */
     @Volatile
     private var connectFinished = false
+
+    /** 连接代次：凭据刷新会发起新连接，旧连接的迟到回调必须丢弃。 */
+    @Volatile
+    private var connectGeneration = 0
 
     init {
         background = style.background.toAwt()
@@ -290,6 +291,7 @@ internal class AgentCommandPanel(
         // 凭据先取快照：connection / password 是可变的，后台线程直接读会读到中途改过的值
         val activeConnection = connection
         val activePassword = password
+        val generation = ++connectGeneration
 
         ApplicationManager.getApplication().executeOnPooledThread {
             val connected = runCatching {
@@ -305,7 +307,8 @@ internal class AgentCommandPanel(
             ApplicationManager.getApplication().invokeLater {
                 connected.fold(
                     onSuccess = { opened ->
-                        if (closed) {
+                        if (closed || generation != connectGeneration) {
+                            // 面板已关或凭据已刷新：旧会话直接丢弃，不能覆盖新连接
                             opened.close()
                             return@fold
                         }
@@ -322,8 +325,11 @@ internal class AgentCommandPanel(
                         if (pending != null) startRun(opened, pending)
                     },
                     onFailure = { error ->
+                        if (closed || generation != connectGeneration) return@fold
                         LOG.info("TalkingShell: agent shell connect failed", error)
                         connectFinished = true
+                        // 连不上就不要把问题留在 scheduled 里等下次意外重连时执行
+                        scheduled = null
                         setStatus("failed · ${error.message ?: error.javaClass.simpleName}")
                     }
                 )
@@ -383,7 +389,7 @@ internal class AgentCommandPanel(
 
         ApplicationManager.getApplication().executeOnPooledThread {
             if (!opened.isConnected()) {
-                failRun(hub, runId, startedAt, "终端会话已断开，请关闭该标签页后重新 RUN。", "failed · 会话已断开")
+                failRun(hub, runId, startedAt, request.question, "终端会话已断开，请关闭该标签页后重新 RUN。", "failed · 会话已断开")
                 return@executeOnPooledThread
             }
             // 等登录完成、提示符画完再写命令：否则第一条命令会被 ssh 的密码提示吃掉
@@ -399,10 +405,12 @@ internal class AgentCommandPanel(
                 } else {
                     "登录没有完成：保存的密码可能不正确，或目标机只允许密钥登录。检查后重新 RUN。"
                 }
-                failRun(hub, runId, startedAt, reason, "failed · 登录未完成")
+                failRun(hub, runId, startedAt, request.question, reason, "failed · 登录未完成")
                 return@executeOnPooledThread
             }
             hub.publishStarted(runId)
+            // 用户这一轮的问题也进轨迹：工具窗口要把「问了什么」和模型回复放在一起
+            hub.publishStep(runId, AgentStep(AgentStepKind.USER, request.question))
             post { if (!closed) setStatus("running · ${request.profile.name}") }
 
             var usage = LlmUsage()
@@ -415,6 +423,14 @@ internal class AgentCommandPanel(
                         appendStep(step)
                     },
                     isCancelled = { closed || !opened.isConnected() },
+                    confirm = { command ->
+                        var approved: String? = null
+                        ApplicationManager.getApplication().invokeAndWait {
+                            val dialog = AgentCommandConfirmDialog(project, command)
+                            approved = if (dialog.showAndGet()) dialog.command().ifBlank { null } else null
+                        }
+                        approved
+                    },
                 )
             }.onSuccess { usage = it.usage }.exceptionOrNull()
 
@@ -447,8 +463,6 @@ internal class AgentCommandPanel(
                     val id = nextId()
                     screens[id] = VtScreen(cols = vtColumns(), rows = VT_ROWS)
                     commands += CommandLine(id, command, fromModel = true)
-                    // 同一条命令也预填到输入框：模型下发时就像用户在 `$` 后面敲出来的一样
-                    modelCommand.value = id to command
                 }
             }
 
@@ -597,9 +611,17 @@ internal class AgentCommandPanel(
     }
 
     /** 这一轮还没开始就失败（会话断开 / 一直等不到登录）：状态栏给出原因。 */
-    private fun failRun(hub: AgentRunHub, runId: Long, startedAt: Long, message: String, status: String) {
+    private fun failRun(
+        hub: AgentRunHub,
+        runId: Long,
+        startedAt: Long,
+        question: String,
+        message: String,
+        status: String,
+    ) {
         setBusy(false)
         hub.publishStarted(runId)
+        hub.publishStep(runId, AgentStep(AgentStepKind.USER, question))
         hub.publishStep(runId, AgentStep(AgentStepKind.ERROR, message))
         hub.publishFinished(runId, AgentRunSummary(LlmUsage(), (System.nanoTime() - startedAt) / 1_000_000))
         post { if (!closed) setStatus(status) }
@@ -632,7 +654,6 @@ internal class AgentCommandPanel(
             CommandList(
                 commands = commands,
                 screens = screens,
-                modelCommand = modelCommand.value,
                 busy = busyState.value,
                 style = terminalStyle(),
                 onSubmit = submit,
@@ -736,9 +757,8 @@ internal class AgentCommandPanel(
 }
 
 /**
- * 命令清单：模型下发的与用户手输的命令按时间排列，底部输入框手输命令。
+ * 命令清单：模型下发的与用户手输的命令按时间排列，底部输入框只用于手输命令。
  *
- * 模型下发的命令同时预填到底部输入框，与用户手输的命令出现在同一位置；
  * 每条命令下面是它的输出；手输的命令一边跑一边追加输出（`tail -f` 之类会持续刷新），
  * 未结束时右侧给一个 `[ stop ]` 发 Ctrl-C。
  */
@@ -746,7 +766,6 @@ internal class AgentCommandPanel(
 private fun CommandList(
     commands: List<CommandLine>,
     screens: Map<Long, VtScreen>,
-    modelCommand: Pair<Long, String>?,
     busy: Boolean,
     style: Style,
     onSubmit: (String) -> Unit,
@@ -818,7 +837,6 @@ private fun CommandList(
             // 输入区放在列表末尾，与命令共用同一 `$` 起始列
             item(key = "composer") {
                 CommandComposer(
-                    modelCommand = modelCommand,
                     busy = busy,
                     history = history,
                     style = style,
@@ -1038,12 +1056,9 @@ private const val DEFAULT_WIDTH_PX = 720
  * - 选区与闪烁开关也在 draw 阶段读，所以打字时只重绘这一小块，不触发重组。
  *
  * Enter 提交、Shift+Enter 换行；Tab 补全（历史 → 内置命令表 → 子命令 → 远端路径）。
- *
- * [modelCommand] 是模型刚下发的命令（带 id）：直接写进这个输入框，显示的位置与手输命令完全相同。
  */
 @Composable
 private fun CommandComposer(
-    modelCommand: Pair<Long, String>?,
     busy: Boolean,
     history: List<String>,
     style: Style,
@@ -1061,20 +1076,6 @@ private fun CommandComposer(
         fontSize = 13.sp,
         color = style.primary,
     )
-
-    // 用 id 作为触发键：模型连续下发同一条命令时也能重新预填
-    val incoming = modelCommand
-    LaunchedEffect(incoming?.first) {
-        if (incoming == null) return@LaunchedEffect
-        val command = incoming.second
-        state.edit {
-            replace(0, length, command)
-            // placeCursorAfterCharAt 的下标必须在 [-1, length)：末尾用 length-1，空文本用 -1
-            placeCursorAfterCharAt((command.length - 1).coerceAtLeast(-1))
-        }
-        candidates = emptyList()
-        candidateIndex = 0
-    }
 
     // 打开标签页就拿到焦点，不用先点一下。
     // 面板要等 Swing 容器真正显示、Compose 场景挂上窗口之后才有焦点可言，所以多试几次。

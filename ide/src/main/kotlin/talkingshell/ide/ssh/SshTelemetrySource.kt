@@ -14,7 +14,7 @@ import talkingshell.core.telemetry.TelemetrySource
 internal class SshTelemetrySource(
     connection: Connection,
     password: String,
-) : TelemetrySource, AutoCloseable {
+) : TelemetrySource {
 
     private val session = SshSession(connection, password)
 
@@ -22,10 +22,16 @@ internal class SshTelemetrySource(
         val output = StringBuilder()
         val startedAt = System.currentTimeMillis()
 
-        session.exec(COLLECT_SCRIPT) { chunk -> output.append(chunk) }
+        val exit = session.exec(COLLECT_SCRIPT) { chunk -> output.append(chunk) }
+        val raw = output.toString()
+        // grep -c 无匹配会返回 1，所以 exit != 0 本身不代表失败；
+        // 只有「非 0 退出码 + 完全没有输出」才是脚本整体没跑起来。
+        if (exit != 0 && raw.isBlank()) {
+            throw IllegalStateException("ssh telemetry collection failed (exit=$exit): empty output")
+        }
 
         return SnapshotParser.parse(
-            raw = output.toString(),
+            raw = raw,
             sampledAtMillis = System.currentTimeMillis(),
             latencyMillis = (System.currentTimeMillis() - startedAt).toInt(),
         )

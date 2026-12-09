@@ -10,7 +10,7 @@ data class AgentMessage(val role: String, val content: String) {
 }
 
 enum class AgentStepKind {
-    THOUGHT, REASONING, MESSAGE, ACTION, OBSERVATION, FINAL, ERROR, CONFIRM, TURN,
+    USER, THOUGHT, REASONING, MESSAGE, ACTION, OBSERVATION, FINAL, ERROR, CONFIRM, TURN,
 
     /** 瞬时状态提示（等待模型响应 / 命令执行中）：只推给界面，不写进轨迹历史。 */
     STATUS,

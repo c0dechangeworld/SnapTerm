@@ -34,7 +34,7 @@ internal class OpsPanelFileEditor(
     private val userData = UserDataHolderBase()
     private val listeners = mutableListOf<PropertyChangeListener>()
 
-    /** 标签页是否可见：不可见时暂停 SSH 轮询，避免后台空转。 */
+    /** 标签页是否可见：不可见时暂停轮询，避免后台空转。 */
     private val editorVisible = mutableStateOf(true)
 
     private val panel: JComponent = JewelToolWindowComposePanel {
@@ -47,7 +47,7 @@ internal class OpsPanelFileEditor(
         )
     }
 
-    /** 没有保存过密码时弹窗索要；返回 null 表示用户取消。 */
+    /** 点击 REFRESH 且没有保存过密码时弹窗索要；返回 null 表示用户取消。 */
     private fun promptPassword(connection: Connection?): String? {
         if (connection == null) return null
         val dialog = PasswordPromptDialog(project, connection)

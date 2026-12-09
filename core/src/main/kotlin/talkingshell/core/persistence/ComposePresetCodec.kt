@@ -12,6 +12,7 @@ object ComposePresetCodec {
 
     private const val FIELD_SEPARATOR = '\t'
     private const val RECORD_SEPARATOR = '\n'
+    private const val MAX_TOKENS = 10_000
 
     fun encode(presets: List<ComposePreset>): String =
         presets.joinToString(RECORD_SEPARATOR.toString()) { preset ->
@@ -34,8 +35,10 @@ object ComposePresetCodec {
             var cursor = 0
 
             fun next(): String? = fields.getOrNull(cursor++)
-            fun count(): Int? = next()?.toIntOrNull()?.takeIf { it >= 0 }
+            fun count(): Int? = next()?.toIntOrNull()?.takeIf { it in 0..MAX_TOKENS }
             fun tokens(amount: Int): List<String>? {
+                // 先确认剩余字段够用：损坏记录里的巨大 count 不能触发预分配
+                if (amount > fields.size - cursor) return null
                 val result = ArrayList<String>(amount)
                 var index = 0
                 while (index < amount) {

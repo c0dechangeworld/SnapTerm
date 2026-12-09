@@ -176,8 +176,39 @@ class ReActAgentTest {
     }
 
     @Test
-    fun `malformed replies are retried once then stopped`() {
-        val llm = ScriptedLlm(listOf("我不知道", "还是不知道"))
+    fun `colonless final answer is recognized`() {
+        val llm = ScriptedLlm(listOf("Final Answer 需要证据。"))
+        val result = ReActAgent(llm, RecordingTool()).run("你好")
+        assertEquals("需要证据。", result.answer)
+    }
+
+    @Test
+    fun `narrative after action input is never executed as a command`() {
+        val llm = ScriptedLlm(
+            listOf(
+                """
+                Thought：需确认当前用户身份及其登录来源信息。
+                Action: terminal_exec
+                Action Input: id; whoami; echo "HOME=${'$'}HOME"
+                Final Answer 需要证据，我先看输出。wait，我该输出Action，然后等结果。已经输出了。
+                """.trimIndent(),
+                "Final Answer: 已确认用户为 jay。",
+            )
+        )
+        val tool = RecordingTool()
+        val result = ReActAgent(llm, tool).run("确认当前用户")
+
+        assertEquals(listOf("id; whoami; echo \"HOME=\$HOME\""), tool.commands)
+        assertEquals("已确认用户为 jay。", result.answer)
+        assertEquals(
+            listOf("需确认当前用户身份及其登录来源信息。"),
+            result.steps.filter { it.kind == AgentStepKind.THOUGHT }.map { it.text },
+        )
+    }
+
+    @Test
+    fun `blank final answer is retried once then stopped`() {
+        val llm = ScriptedLlm(listOf("Final Answer:", "Final Answer:"))
         val result = ReActAgent(llm, RecordingTool()).run("你好")
 
         assertTrue(result.answer.contains("未遵循"))
@@ -185,6 +216,98 @@ class ReActAgentTest {
         assertEquals(5, result.steps.size)
         assertEquals(2, result.steps.count { it.kind == AgentStepKind.MESSAGE })
         assertEquals(2, result.steps.count { it.kind == AgentStepKind.ERROR })
+    }
+
+    @Test
+    fun `free text conclusion without final answer label is accepted`() {
+        val reply = """
+            证据
+            · whoami 输出: jay。
+            · id 输出: uid=501(jay) gid=20(staff)。
+
+            建议
+            · 需要完整身份时执行 `id -un; id -Gn`。
+            · 查看提权能力：`sudo -n true && echo has-sudo || echo no-sudo`。
+        """.trimIndent()
+        val llm = ScriptedLlm(listOf(reply))
+        val tool = RecordingTool()
+        val result = ReActAgent(llm, tool).run("确认当前用户")
+
+        assertEquals(reply, result.answer)
+        assertTrue(tool.commands.isEmpty())
+        assertTrue(result.steps.any { it.kind == AgentStepKind.FINAL })
+        assertTrue(result.steps.none { it.kind == AgentStepKind.ERROR })
+    }
+
+    @Test
+    fun `thought glued into action input is stripped from the command`() {
+        val llm = ScriptedLlm(
+            listOf(
+                "Action: terminal_exec\nAction Input: idThought： 已确认当前执行身份为 `root`（UID 0），证据充分，无需再调用工具。",
+                "Final Answer: 身份已确认。",
+            )
+        )
+        val tool = RecordingTool()
+        val result = ReActAgent(llm, tool).run("确认身份")
+
+        assertEquals(listOf("id"), tool.commands)
+        assertEquals("身份已确认。", result.answer)
+    }
+
+    @Test
+    fun `protocol labels inside a command are not stripped`() {
+        val llm = ScriptedLlm(
+            listOf(
+                "Action: terminal_exec\nAction Input: grep 'Thought:' file",
+                "Final Answer: 完成。",
+            )
+        )
+        val tool = RecordingTool()
+        val result = ReActAgent(llm, tool).run("查日志")
+
+        assertEquals(listOf("grep 'Thought:' file"), tool.commands)
+        assertEquals("完成。", result.answer)
+    }
+
+    @Test
+    fun `embedded command in action line is still executed`() {
+        val llm = ScriptedLlm(
+            listOf("Action: terminal_exec(df -h)", "Final Answer: 完成。")
+        )
+        val tool = RecordingTool()
+        val result = ReActAgent(llm, tool).run("查磁盘")
+
+        assertEquals(listOf("df -h"), tool.commands)
+        assertEquals("完成。", result.answer)
+    }
+
+    @Test
+    fun `malformed json action input does not crash the run`() {
+        val llm = ScriptedLlm(
+            listOf(
+                "Action: terminal_exec\nAction Input: {\"command\": \"df -h\"",
+                "Final Answer: 完成。",
+            )
+        )
+        val result = ReActAgent(llm, RecordingTool()).run("查磁盘")
+        assertEquals("完成。", result.answer)
+    }
+
+    @Test
+    fun `mutating command is skipped when no confirm handler is wired`() {
+        val llm = ScriptedLlm(
+            listOf("Action: terminal_exec\nAction Input: kill 123", "Final Answer: 已跳过。")
+        )
+        val tool = ConfirmingTool()
+        val result = ReActAgent(llm, tool).run("处理进程")
+
+        assertEquals(emptyList<String>(), tool.commands)
+        assertTrue(result.steps.any { it.kind == AgentStepKind.CONFIRM })
+        assertEquals(
+            listOf("用户跳过了该命令。请换一条只读命令继续，或给出 Final Answer。"),
+            result.steps.filter { it.kind == AgentStepKind.OBSERVATION }.map { it.text },
+        )
+        assertEquals("已跳过。", result.answer)
     }
 
     @Test

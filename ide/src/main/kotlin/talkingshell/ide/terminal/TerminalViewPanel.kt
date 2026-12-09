@@ -6,6 +6,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.JBUI
+import talkingshell.core.model.ConnectionProtocol
 import talkingshell.ide.ssh.ShellSession
 import talkingshell.ide.ui.ConnectionsUiState
 import talkingshell.ide.ui.PasswordPromptDialog
@@ -24,7 +25,8 @@ import javax.swing.JPanel
 /**
  * 编辑器标签页里的交互式终端。
  *
- * 渲染交给 JediTerm（终端插件自带），数据通路是我们自己的 SSH shell：
+ * 渲染交给 JediTerm（终端插件自带），数据通路是我们自己的 shell 会话：
+ * SSH 连接起系统 ssh，本机连接直接起本地 shell。
  * 所以既有真实终端的提示符与交互，又能套上插件的磷光外框。
  */
 internal class TerminalViewPanel(
@@ -37,6 +39,8 @@ internal class TerminalViewPanel(
     private val status = JLabel()
     private val terminalParent: Disposable = Disposer.newDisposable("TalkingShell terminal")
 
+    /** 标签页关闭后置位；startSession 的异步回调据此丢弃迟到的会话。 */
+    @Volatile private var disposed = false
     private var session: ShellSession? = null
     private var widget: JComponent? = null
 
@@ -53,7 +57,8 @@ internal class TerminalViewPanel(
     fun focusComponent(): JComponent? = widget
 
     fun dispose() {
-        // 先停 SSH 会话：销毁 PTY 会让 JediTerm 读线程的阻塞 read() 拿到 EOF 退出，
+        disposed = true
+        // 先停 shell 会话：销毁 PTY 会让 JediTerm 读线程的阻塞 read() 拿到 EOF 退出，
         // 之后再 dispose 组件，避免组件等待一个还卡在 read() 上的线程。
         session?.close()
         widget?.let { JediTermBridge.dispose(it) }
@@ -63,7 +68,8 @@ internal class TerminalViewPanel(
     }
 
     private fun startSession() {
-        val password = resolvePassword()
+        val isLocal = file.connection.protocol == ConnectionProtocol.LOCAL
+        val password = resolvePassword(isLocal)
 
         ApplicationManager.getApplication().executeOnPooledThread {
             // 进程启动期间顺便把终端组件的类先加载好，避免 EDT 上首次创建时卡一下
@@ -71,20 +77,32 @@ internal class TerminalViewPanel(
 
             val connected = runCatching {
                 // 用 resolvePassword() 的结果（可能是刚补录并保存到凭据库的密码），否则本次连接仍会缺密码
-                ShellSession(file.connection.copy(password = password), file.name, password).also { it.connect() }
+                ShellSession(
+                    connection = file.connection.copy(password = password),
+                    name = file.name,
+                    password = password,
+                    local = isLocal,
+                ).also { it.connect() }
             }
 
             ApplicationManager.getApplication().invokeLater {
                 connected.fold(
                     onSuccess = { shell ->
-                        session = shell
-                        attachTerminal(shell)
-                        setStatus("ssh started · ${file.connection.endpoint}")
+                        if (disposed) {
+                            // 标签页已关闭：丢弃迟到的会话，关掉 PTY 避免泄漏和标签复活
+                            shell.close()
+                        } else {
+                            session = shell
+                            attachTerminal(shell)
+                            setStatus("${if (isLocal) "local" else "ssh"} started · ${file.connection.endpoint}")
+                        }
                     },
                     onFailure = { error ->
-                        LOG.info("TalkingShell: ssh shell connect failed", error)
-                        showMessage("! ${error.message ?: error.javaClass.simpleName}")
-                        setStatus("failed · ${file.connection.endpoint}")
+                        if (!disposed) {
+                            LOG.info("TalkingShell: shell connect failed", error)
+                            showMessage("! ${error.message ?: error.javaClass.simpleName}")
+                            setStatus("failed · ${file.connection.endpoint}")
+                        }
                     }
                 )
             }
@@ -111,10 +129,11 @@ internal class TerminalViewPanel(
     }
 
     /**
-     * 取连接密码：连接里已保存（凭据库）就直接用；否则弹一次窗，输入后落凭据库，
-     * 下次不再问。取消则留空，交给 ssh 自己在 PTY 里问（兼容公钥/keychain 免密）。
+     * 取连接密码：本机连接不需要密码；SSH 连接里已保存（凭据库）就直接用，
+     * 否则弹一次窗，输入后落凭据库，下次不再问。取消则留空，交给 ssh 自己在 PTY 里问。
      */
-    private fun resolvePassword(): String {
+    private fun resolvePassword(isLocal: Boolean): String {
+        if (isLocal) return ""
         if (file.connection.password.isNotBlank()) return file.connection.password
         val dialog = PasswordPromptDialog(project, file.connection)
         if (!dialog.showAndGet()) return ""
@@ -150,7 +169,10 @@ internal class TerminalViewPanel(
             font = mono(Font.BOLD, 13)
             foreground = style.primary.toAwt()
         }
-        val subtitle = JLabel("ssh · ${file.connection.endpoint}").apply {
+        val subtitle = JLabel(
+            if (file.connection.protocol == ConnectionProtocol.LOCAL) "local · ${file.connection.name}"
+            else "ssh · ${file.connection.endpoint}"
+        ).apply {
             font = mono(Font.PLAIN, 10)
             foreground = style.muted.toAwt()
         }
